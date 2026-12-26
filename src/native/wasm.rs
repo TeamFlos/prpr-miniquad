@@ -413,8 +413,9 @@ pub extern "C" fn resize(width: i32, height: i32) {
 #[no_mangle]
 pub extern "C" fn touch(phase: u32, id: u32, x: f32, y: f32) {
     let phase = keycodes::translate_touch_phase(phase as _);
+    let time = unsafe { now() };
     tl_event_handler(|event_handler| {
-        event_handler.touch_event(phase, id as _, x as _, y as _);
+        event_handler.touch_event(phase, id as _, x as _, y as _, time);
     });
 }
 

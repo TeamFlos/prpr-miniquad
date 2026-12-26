@@ -20,7 +20,6 @@ use {
         cell::RefCell,
         os::raw::c_void,
         sync::{mpsc, Arc, Mutex},
-        thread::{self},
     },
 };
 
@@ -30,7 +29,6 @@ struct MainThreadState {
     update_requested: bool,
     view: *mut Object,
     keymods: KeyMods,
-    cur_msg: Message,
 }
 
 struct IosDisplay {
@@ -47,6 +45,10 @@ struct IosDisplay {
     _gles2: bool,
     f: Option<Box<dyn 'static + FnOnce() -> Box<dyn EventHandler>>>,
     state: Arc<Mutex<MainThreadState>>,
+    requests_rx: mpsc::Receiver<crate::native::Request>,
+    messages_rx: mpsc::Receiver<Message>,
+    blocking_event_loop: bool,
+    pause_transition_frame: bool,
 }
 
 impl IosDisplay {
@@ -88,12 +90,21 @@ fn get_window_payload(this: &Object) -> &mut IosDisplay {
 fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
     match msg {
         Message::Pause => {
-            payload.state.lock().unwrap().paused = true;
+            let was_paused = {
+                let mut state = payload.state.lock().unwrap();
+                let was = state.paused;
+                state.paused = true;
+                was
+            };
+            if !was_paused {
+                payload.pause_transition_frame = true;
+            }
             if let Some(ref mut event_handler) = payload.event_handler {
                 event_handler.window_minimized_event();
             }
         }
         Message::Resume => {
+            payload.pause_transition_frame = false;
             let mut state = payload.state.lock().unwrap();
             state.paused = false;
             state.update_requested = true;
@@ -109,10 +120,11 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
             touch_id,
             x,
             y,
+            time,
         } => {
             payload.state.lock().unwrap().update_requested = true;
             if let Some(ref mut event_handler) = payload.event_handler {
-                event_handler.touch_event(phase, touch_id, x, y);
+                event_handler.touch_event(phase, touch_id, x, y, time);
             }
         }
         Message::Character { character } => {
@@ -207,6 +219,7 @@ enum Message {
         touch_id: u64,
         x: f32,
         y: f32,
+        time: f64,
     },
     Character {
         character: u32,
@@ -345,11 +358,13 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
                     ios_pos.y *= content_scale_factor;
                 }
 
+                let time: f64 = msg_send![ios_touch, timestamp];
                 send_message(Message::Touch {
                     phase,
                     touch_id,
                     x: ios_pos.x as f32,
                     y: ios_pos.y as f32,
+                    time,
                 });
             }
         }
@@ -370,80 +385,6 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
         on_touch(this, event, TouchPhase::Cancelled);
     }
 
-    extern "C" fn process_message(this: &Object, _: Sel, _: ObjcId) {
-        let payload = get_window_payload(this);
-        if payload.event_handler.is_none() {
-            payload.init_event_handler();
-        }
-        let msg = {
-            let state = payload.state.lock().unwrap();
-            state.cur_msg
-        };
-        match msg {
-            Message::Pause => {
-                let mut state = payload.state.lock().unwrap();
-                state.paused = true;
-            }
-            Message::Resume => {
-                let mut state = payload.state.lock().unwrap();
-                state.paused = false;
-            }
-            Message::Destroy => {
-                let mut state = payload.state.lock().unwrap();
-                state.quit = true;
-            }
-            Message::Touch {
-                phase,
-                touch_id,
-                x,
-                y,
-            } => {
-                if let Some(ref mut event_handler) = payload.event_handler {
-                    let timestamp: f64 = msg_send![ios_touch, timestamp];
-                    event_handler.touch_event(phase, touch_id, x, y, timestamp);
-                }
-            }
-            Message::Character { character } => {
-                if let Some(character) = char::from_u32(character) {
-                    if let Some(ref mut event_handler) = payload.event_handler {
-                        event_handler.char_event(character, Default::default(), false);
-                    }
-                }
-            }
-            Message::KeyDown { keycode } => {
-                let mut state = payload.state.lock().unwrap();
-                match keycode {
-                    KeyCode::LeftShift | KeyCode::RightShift => state.keymods.shift = true,
-                    KeyCode::LeftControl | KeyCode::RightControl => state.keymods.ctrl = true,
-                    KeyCode::LeftAlt | KeyCode::RightAlt => state.keymods.alt = true,
-                    KeyCode::LeftSuper | KeyCode::RightSuper => state.keymods.logo = true,
-                    _ => {}
-                }
-                if let Some(ref mut event_handler) = payload.event_handler {
-                    event_handler.key_down_event(keycode, state.keymods, false);
-                }
-            }
-            Message::KeyUp { keycode } => {
-                let mut state = payload.state.lock().unwrap();
-                match keycode {
-                    KeyCode::LeftShift | KeyCode::RightShift => state.keymods.shift = false,
-                    KeyCode::LeftControl | KeyCode::RightControl => state.keymods.ctrl = false,
-                    KeyCode::LeftAlt | KeyCode::RightAlt => state.keymods.alt = false,
-                    KeyCode::LeftSuper | KeyCode::RightSuper => state.keymods.logo = false,
-                    _ => {}
-                }
-                if let Some(ref mut event_handler) = payload.event_handler {
-                    event_handler.key_up_event(keycode, state.keymods);
-                }
-            }
-            Message::Resize { width, height } => {
-                if let Some(ref mut event_handler) = payload.event_handler {
-                    event_handler.resize_event(width as _, height as _);
-                }
-            }
-        }
-    }
-
     unsafe {
         decl.add_method(sel!(isOpaque), yes as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(
@@ -461,10 +402,6 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
         decl.add_method(
             sel!(touchesCanceled: withEvent:),
             touches_canceled as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
-        );
-        decl.add_method(
-            sel!(processMessage:),
-            process_message as extern "C" fn(&Object, Sel, ObjcId),
         );
     }
 
@@ -525,9 +462,14 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
             dispatch_message(payload, msg);
         }
 
-        // Skip the draw if paused. `CADisplayLink` keeps ticking cheaply.
+        // Skip the draw if paused, except for a single transition frame so
+        // async game loops can process the pause notification immediately.
         if payload.state.lock().unwrap().paused {
-            return;
+            if payload.pause_transition_frame {
+                payload.pause_transition_frame = false;
+            } else {
+                return;
+            }
         }
 
         // Measure the view, not the device screen — iOS-on-Mac
@@ -609,7 +551,7 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         }
 
         let paused = payload.state.lock().unwrap().paused;
-        if paused {
+        if paused && !payload.pause_transition_frame {
             return;
         }
 
@@ -721,6 +663,10 @@ pub fn define_view_controller() -> *const Class {
         1 // UIStatusBarStyleLightContent
     }
 
+    extern "C" fn preferred_screen_edges_deferring_system_gestures(_: &Object, _: Sel) -> u64 {
+        15 // UIRectEdgeAll
+    }
+
     unsafe {
         decl.add_method(
             sel!(viewDidLayoutSubviews),
@@ -729,6 +675,14 @@ pub fn define_view_controller() -> *const Class {
         decl.add_method(
             sel!(preferredStatusBarStyle),
             preferred_status_bar_style as extern "C" fn(&Object, Sel) -> i64,
+        );
+        decl.add_method(
+            sel!(prefersStatusBarHidden),
+            yes as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        decl.add_method(
+            sel!(preferredScreenEdgesDeferringSystemGestures),
+            preferred_screen_edges_deferring_system_gestures as extern "C" fn(&Object, Sel) -> u64,
         );
     }
     decl.register()
@@ -802,6 +756,7 @@ unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, high_dpi: 
         displayLinkWithTarget: glk_view_dlg_obj
         selector: sel!(onDisplayLink:)
     ];
+    msg_send_![display_link, setPreferredFramesPerSecond: 120i64];
     let main_run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
     let common_modes = if frameworks::NSRunLoopCommonModes.is_null() {
         apple_util::str_to_nsstring("kCFRunLoopCommonModes")
@@ -839,7 +794,7 @@ unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: b
 
     msg_send_![mtk_view_obj, setEnableSetNeedsDisplay: NO];
     msg_send_![mtk_view_obj, setPaused: YES];
-    msg_send_![mtk_view_obj, setPreferredFramesPerSecond: 60];
+    msg_send_![mtk_view_obj, setPreferredFramesPerSecond: 120i64];
     msg_send_![mtk_view_obj, setDelegate: mtk_view_dlg_obj];
     let device = MTLCreateSystemDefaultDevice();
     msg_send_![mtk_view_obj, setDevice: device];
@@ -863,6 +818,7 @@ unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: b
         displayLinkWithTarget: mtk_view_dlg_obj
         selector: sel!(onDisplayLink:)
     ];
+    msg_send_![display_link, setPreferredFramesPerSecond: 120i64];
     let main_run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
     let common_modes = if frameworks::NSRunLoopCommonModes.is_null() {
         apple_util::str_to_nsstring("kCFRunLoopCommonModes")
@@ -923,7 +879,7 @@ pub fn define_app_delegate() -> *const Class {
     }
 
     extern "C" fn did_finish_launching_with_options(
-        _: &Object,
+        delegate_self: &Object,
         _: Sel,
         _: ObjcId,
         _: ObjcId,
@@ -941,9 +897,6 @@ pub fn define_app_delegate() -> *const Class {
             };
             let screen_width = (screen_rect.size.width * scale) as i32;
             let screen_height = (screen_rect.size.height * scale) as i32;
-
-            let window_obj: ObjcId = msg_send![class!(UIWindow), alloc];
-            let window_obj: ObjcId = msg_send![window_obj, initWithFrame: screen_rect];
 
             let view = match conf.platform.apple_gfx_api {
                 AppleGfxApi::OpenGl => {
@@ -1019,7 +972,7 @@ pub fn define_app_delegate() -> *const Class {
                 (textview_dlg, textview)
             };
 
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, messages_rx) = std::sync::mpsc::channel();
 
             MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx));
 
@@ -1031,6 +984,7 @@ pub fn define_app_delegate() -> *const Class {
                 gfx_api: conf.platform.apple_gfx_api,
                 blocking_event_loop: conf.platform.blocking_event_loop,
                 view: view.view,
+                view_ctrl: view.view_ctrl,
                 ..NativeDisplayData::new(screen_width, screen_height, tx, clipboard)
             });
 
@@ -1045,7 +999,6 @@ pub fn define_app_delegate() -> *const Class {
                     alt: false,
                     logo: false,
                 },
-                cur_msg: Message::Resume,
             }));
 
             let payload = Box::new(IosDisplay {
@@ -1062,6 +1015,10 @@ pub fn define_app_delegate() -> *const Class {
                 event_handler: None,
                 _gles2: view._gles2,
                 state: state_original.clone(),
+                requests_rx,
+                messages_rx,
+                blocking_event_loop: conf.platform.blocking_event_loop,
+                pause_transition_frame: false,
             });
             let payload_ptr = Box::into_raw(payload) as *mut std::ffi::c_void;
 
@@ -1072,6 +1029,10 @@ pub fn define_app_delegate() -> *const Class {
             let window: ObjcId = msg_send![class!(UIWindow), alloc];
             let window: ObjcId = msg_send![window, initWithFrame: screen_rect];
             msg_send_![window, setRootViewController: view.view_ctrl];
+            msg_send_![
+                view.view_ctrl,
+                setNeedsUpdateOfScreenEdgesDeferringSystemGestures
+            ];
             msg_send_![window, makeKeyAndVisible];
             let delegate_mut = delegate_self as *const Object as *mut Object;
             (*delegate_mut).set_ivar("window", window);
@@ -1081,10 +1042,24 @@ pub fn define_app_delegate() -> *const Class {
     }
 
     extern "C" fn application_did_become_active(_: &Object, _: Sel, _: ObjcId) {
+        let listener = native_display()
+            .lock()
+            .ok()
+            .and_then(|d| d.pause_resume_listener);
+        if let Some(listener) = listener {
+            listener(false);
+        }
         send_message(Message::Resume);
     }
 
     extern "C" fn application_will_resign_active(_: &Object, _: Sel, _: ObjcId) {
+        let listener = native_display()
+            .lock()
+            .ok()
+            .and_then(|d| d.pause_resume_listener);
+        if let Some(listener) = listener {
+            listener(true);
+        }
         send_message(Message::Pause);
     }
 

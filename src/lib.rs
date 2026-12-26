@@ -108,6 +108,7 @@ fn set_display(display: native::NativeDisplayData) {
 }
 /// This for now is Android specific since the process can continue running but the display
 /// is restarted. We support reinitializing the display.
+#[cfg(any(target_os = "android", target_env = "ohos"))]
 fn set_or_replace_display(display: native::NativeDisplayData) {
     if let Some(m) = NATIVE_DISPLAY.get() {
         // Replace existing display
@@ -478,6 +479,11 @@ pub mod window {
     pub fn is_ime_enabled() -> bool {
         let d = native_display().lock().unwrap();
         d.ime_enabled
+    }
+
+    pub fn set_pause_resume_listener(listener: fn(bool)) {
+        let mut d = native_display().lock().unwrap();
+        d.pause_resume_listener = Some(listener);
     }
 
     #[cfg(target_vendor = "apple")]
