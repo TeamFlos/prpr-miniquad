@@ -306,7 +306,10 @@ impl MainThreadState {
             }
             ShowKeyboard(show) => unsafe {
                 let env = attach_jni_env();
-                ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
+                if let Some((class, method)) = find_activity_method(env, b"showKeyboard\0", b"(Z)V\0") {
+                    (**env).CallVoidMethod.unwrap()(env, ACTIVITY, method, show as i32);
+                    (**env).DeleteLocalRef.unwrap()(env, class);
+                }
             },
             UpdateTextInputState {
                 text,
@@ -318,22 +321,28 @@ impl MainThreadState {
                 max_length,
             } => unsafe {
                 let env = attach_jni_env();
-                let c_text = std::ffi::CString::new(text).unwrap_or_default();
-                let text_jstring = (**env).NewStringUTF.unwrap()(env, c_text.as_ptr());
-                ndk_utils::call_void_method!(
+                if let Some((class, method)) = find_activity_method(
                     env,
-                    ACTIVITY,
-                    "updateTextInputState",
-                    "(Ljava/lang/String;IIZZJI)V",
-                    text_jstring,
-                    selection_start as i32,
-                    selection_end as i32,
-                    is_password as i32,
-                    is_multiline as i32,
-                    element_id as i64,
-                    max_length as i32
-                );
-                (**env).DeleteLocalRef.unwrap()(env, text_jstring);
+                    b"updateTextInputState\0",
+                    b"(Ljava/lang/String;IIZZJI)V\0",
+                ) {
+                    let c_text = std::ffi::CString::new(text).unwrap_or_default();
+                    let text_jstring = (**env).NewStringUTF.unwrap()(env, c_text.as_ptr());
+                    (**env).CallVoidMethod.unwrap()(
+                        env,
+                        ACTIVITY,
+                        method,
+                        text_jstring,
+                        selection_start as i32,
+                        selection_end as i32,
+                        is_password as i32,
+                        is_multiline as i32,
+                        element_id as i64,
+                        max_length as i32,
+                    );
+                    (**env).DeleteLocalRef.unwrap()(env, text_jstring);
+                    (**env).DeleteLocalRef.unwrap()(env, class);
+                }
             },
             SetImePosition { .. } => {
                 // IME position control not applicable on Android
@@ -377,6 +386,27 @@ pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv {
     env
 }
 
+unsafe fn find_activity_method(
+    env: *mut ndk_sys::JNIEnv,
+    name: &[u8],
+    sig: &[u8],
+) -> Option<(ndk_sys::jclass, ndk_sys::jmethodID)> {
+    if ACTIVITY.is_null() {
+        return None;
+    }
+    let class = (**env).GetObjectClass.unwrap()(env, ACTIVITY);
+    if class.is_null() {
+        return None;
+    }
+    let method = (**env).GetMethodID.unwrap()(env, class, name.as_ptr() as _, sig.as_ptr() as _);
+    if (**env).ExceptionCheck.unwrap()(env) != 0 || method.is_null() {
+        (**env).ExceptionClear.unwrap()(env);
+        (**env).DeleteLocalRef.unwrap()(env, class);
+        return None;
+    }
+    Some((class, method))
+}
+
 pub struct AndroidClipboard {}
 impl AndroidClipboard {
     pub fn new() -> AndroidClipboard {
@@ -387,37 +417,38 @@ impl crate::native::Clipboard for AndroidClipboard {
     fn get(&mut self) -> Option<String> {
         unsafe {
             let env = attach_jni_env();
-
-            let text = ndk_utils::call_object_method!(
-                env,
-                ACTIVITY,
-                "getClipboardText",
-                "()Ljava/lang/String;"
-            );
+            let (class, method) =
+                find_activity_method(env, b"getClipboardText\0", b"()Ljava/lang/String;\0")?;
+            let text = (**env).CallObjectMethod.unwrap()(env, ACTIVITY, method);
+            (**env).DeleteLocalRef.unwrap()(env, class);
             if text.is_null() {
                 return None;
             }
 
-            let text = ndk_utils::get_utf_str!(env, text);
-            Some(text)
+            let out = ndk_utils::get_utf_str!(env, text);
+            (**env).DeleteLocalRef.unwrap()(env, text);
+            Some(out)
         }
     }
 
     fn set(&mut self, data: &str) {
-        let data = std::ffi::CString::new(data).unwrap();
+        let Ok(data) = std::ffi::CString::new(data) else {
+            return;
+        };
         unsafe {
             let env = attach_jni_env();
-
-            let new_string_utf = (**env).NewStringUTF.unwrap();
-            let jtext = new_string_utf(env, data.as_ptr());
-
-            ndk_utils::call_void_method!(
+            let target = find_activity_method(
                 env,
-                ACTIVITY,
-                "setClipboardText",
-                "(Ljava/lang/String;)V",
-                jtext
-            );
+                b"setClipboardText\0",
+                b"(Ljava/lang/String;)V\0",
+            )
+            .or_else(|| find_activity_method(env, b"copy\0", b"(Ljava/lang/String;)V\0"));
+            if let Some((class, method)) = target {
+                let jtext = (**env).NewStringUTF.unwrap()(env, data.as_ptr());
+                (**env).CallVoidMethod.unwrap()(env, ACTIVITY, method, jtext);
+                (**env).DeleteLocalRef.unwrap()(env, jtext);
+                (**env).DeleteLocalRef.unwrap()(env, class);
+            }
         }
     }
 }
