@@ -397,54 +397,62 @@ impl Wgl {
         if SetPixelFormat(display.dc, pixel_format as _, &pfd) == 0 {
             panic!("WGL: Failed to set selected pixel format!");
         }
-        if !self.arb_create_context {
-            panic!("WGL: ARB_create_context required!\n");
-        }
-        if !self.arb_create_context_profile {
-            panic!("WGL: ARB_create_context_profile required!");
-        }
-
         // CreateContextAttribsARB is supposed to create the context with
         // the highest version version possible
         // but, somehow, sometimes, it creates 2.1 context when 3.1 is in fact available
         // so this is a workaround: try to create 3.1, and if it fails, go for 2.1
-        let attrs = [
-            WGL_CONTEXT_MAJOR_VERSION_ARB,
-            3,
-            WGL_CONTEXT_MINOR_VERSION_ARB,
-            1,
-            WGL_CONTEXT_FLAGS_ARB,
-            WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB,
-            WGL_CONTEXT_PROFILE_MASK_ARB,
-            WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-            0,
-            0,
-        ];
-        let mut gl_ctx = self.CreateContextAttribsARB.unwrap()(
-            display.dc,
-            std::ptr::null_mut(),
-            attrs.as_ptr() as *const _,
-        );
-
-        if gl_ctx.is_null() {
-            eprintln!("WGL: failed to create 3.1 context, trying 2.1");
-
+        let gl_ctx = if self.arb_create_context
+            && self.arb_create_context_profile
+            && self.CreateContextAttribsARB.is_some()
+        {
+            let create_context_attribs = self.CreateContextAttribsARB.unwrap();
             let attrs = [
                 WGL_CONTEXT_MAJOR_VERSION_ARB,
-                2,
+                3,
                 WGL_CONTEXT_MINOR_VERSION_ARB,
                 1,
                 WGL_CONTEXT_FLAGS_ARB,
+                WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB,
+                WGL_CONTEXT_PROFILE_MASK_ARB,
                 WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
                 0,
                 0,
             ];
-            gl_ctx = self.CreateContextAttribsARB.unwrap()(
+            let mut ctx = create_context_attribs(
                 display.dc,
                 std::ptr::null_mut(),
                 attrs.as_ptr() as *const _,
             );
-        }
+
+            if ctx.is_null() {
+                eprintln!("WGL: failed to create 3.1 context, trying 2.1");
+
+                let attrs = [
+                    WGL_CONTEXT_MAJOR_VERSION_ARB,
+                    2,
+                    WGL_CONTEXT_MINOR_VERSION_ARB,
+                    1,
+                    WGL_CONTEXT_FLAGS_ARB,
+                    WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+                    0,
+                    0,
+                ];
+                ctx = create_context_attribs(
+                    display.dc,
+                    std::ptr::null_mut(),
+                    attrs.as_ptr() as *const _,
+                );
+            }
+
+            if ctx.is_null() {
+                eprintln!("WGL: failed to create ARB context, falling back to legacy wglCreateContext");
+                (display.libopengl32.wglCreateContext)(display.dc)
+            } else {
+                ctx
+            }
+        } else {
+            (display.libopengl32.wglCreateContext)(display.dc)
+        };
 
         if gl_ctx.is_null() {
             let err = GetLastError();

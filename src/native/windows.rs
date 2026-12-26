@@ -1,4 +1,9 @@
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, time::SystemTime};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    sync::atomic::AtomicU64,
+};
 
 use crate::{
     CursorIcon, EventHandler, TouchPhase, conf::{Conf, Icon}, event::{KeyMods, MouseButton}, native::{NativeDisplayData, Request}
@@ -14,6 +19,7 @@ use winapi::{
     um::{
         imm::{HIMC, ImmGetContext, ImmReleaseContext},
         libloaderapi::{GetModuleHandleW, GetProcAddress},
+        profileapi::{QueryPerformanceCounter, QueryPerformanceFrequency},
         shellapi::{DragAcceptFiles, DragQueryFileW, HDROP},
         shellscalingapi::*,
         wingdi::*,
@@ -104,6 +110,7 @@ use libopengl32::LibOpengl32;
 
 pub(crate) struct WindowsDisplay {
     fullscreen: bool,
+    windowed_rect: Option<RECT>,
     dpi_aware: bool,
     window_resizable: bool,
     cursor_grabbed: bool,
@@ -275,14 +282,24 @@ impl WindowsDisplay {
     }
 
     fn set_fullscreen(&mut self, fullscreen: bool) {
-        self.fullscreen = fullscreen as _;
-
-        let win_style: DWORD = get_win_style(self.fullscreen, self.window_resizable);
+        if fullscreen == self.fullscreen {
+            return;
+        }
 
         unsafe {
-            #[cfg(target_arch = "x86_64")]
+            if fullscreen {
+                let mut rect: RECT = std::mem::zeroed();
+                if GetWindowRect(self.wnd, &mut rect as *mut _ as _) != 0 {
+                    self.windowed_rect = Some(rect);
+                }
+            }
+
+            self.fullscreen = fullscreen;
+            let win_style: DWORD = get_win_style(self.fullscreen, self.window_resizable);
+
+            #[cfg(target_pointer_width = "64")]
             SetWindowLongPtrA(self.wnd, GWL_STYLE, win_style as _);
-            #[cfg(target_arch = "x86")]
+            #[cfg(target_pointer_width = "32")]
             SetWindowLong(self.wnd, GWL_STYLE, win_style as _);
 
             if self.fullscreen {
@@ -293,28 +310,44 @@ impl WindowsDisplay {
                     0,
                     GetSystemMetrics(SM_CXSCREEN),
                     GetSystemMetrics(SM_CYSCREEN),
-                    SWP_FRAMECHANGED,
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
+                );
+            } else if let Some(rect) = self.windowed_rect {
+                SetWindowPos(
+                    self.wnd,
+                    std::ptr::null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
                 );
             } else {
                 let (w, h) = {
                     let d = crate::native_display().lock().unwrap();
                     (d.screen_width, d.screen_height)
                 };
-
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let win_style_ex: DWORD = GetWindowLongA(self.wnd, GWL_EXSTYLE) as _;
+                AdjustWindowRectEx(&mut rect as *mut _ as _, win_style, false as _, win_style_ex);
                 SetWindowPos(
                     self.wnd,
-                    HWND_TOP,
+                    std::ptr::null_mut(),
                     0,
                     0,
-                    // this is probably not correct: with high dpi content_width and window_width are actually different..
-                    w,
-                    h,
-                    SWP_FRAMECHANGED,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
                 );
             }
 
             ShowWindow(self.wnd, SW_SHOW);
-        };
+        }
     }
 }
 
@@ -374,11 +407,33 @@ unsafe fn convert_to_absolute(hwnd: HWND, x: i32, y: i32) -> (f32, f32) {
     (x as f32, y as f32)
 }
 
-fn get_uptime() -> f64 {
-    let start = SystemTime::UNIX_EPOCH;
-    let now = SystemTime::now();
-    let duration = now.duration_since(start).expect("Time went backwards");
-    duration.as_secs() as f64 + duration.subsec_nanos() as f64 * 1e-9
+#[inline]
+fn get_qpc_frequency_inverse() -> f64 {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static FREQ_INV: AtomicU64 = AtomicU64::new(0);
+
+    let freq_inv = FREQ_INV.load(Relaxed);
+    if freq_inv != 0 {
+        return f64::from_bits(freq_inv);
+    }
+
+    let mut freq: i64 = 0;
+    let result = unsafe { QueryPerformanceFrequency(&mut freq as *mut i64 as *mut _) };
+    if result == 0 || freq == 0 {
+        panic!("Critical error: The hardware or OS does not support QueryPerformanceFrequency.");
+    }
+    let freq_inv = 1. / freq as f64;
+    FREQ_INV.store(f64::to_bits(freq_inv), Relaxed);
+    freq_inv
+}
+
+pub fn get_uptime() -> f64 {
+    let mut counter_i64: i64 = 0;
+    unsafe {
+        QueryPerformanceCounter(&mut counter_i64 as *mut i64 as *mut _);
+    }
+    counter_i64 as f64 * get_qpc_frequency_inverse()
 }
 
 unsafe fn key_mods() -> KeyMods {
@@ -505,7 +560,7 @@ unsafe extern "system" fn win32_wndproc(
                 return 0;
             }
             pointer_infos.set_len(pointer_info_count);
-            let time = get_uptime();
+            let qpc_freq_inv = get_qpc_frequency_inverse();
             for pointer_info in pointer_infos.iter().rev() {
                 match pointer_info.pointerType {
                     PT_TOUCH => {
@@ -520,13 +575,18 @@ unsafe extern "system" fn win32_wndproc(
                             POINTER_FLAG_DOWN => TouchPhase::Started,
                             x => panic!("Unsupported touch phase: 0x{:x}", x),
                         };
+                        let time = if pointer_info.PerformanceCount != 0 {
+                            (pointer_info.PerformanceCount as f64) * qpc_freq_inv
+                        } else {
+                            get_uptime()
+                        };
 
                         event_handler.touch_event(
                             phase,
                             pointer_info.pointerId as _,
                             x * payload.mouse_scale,
                             y * payload.mouse_scale,
-                            time as _,
+                            time,
                         );
                     }
                     PT_MOUSE => {
@@ -1273,7 +1333,8 @@ where
 
         let (msg_wnd, msg_dc) = create_msg_window();
         let mut display = WindowsDisplay {
-            fullscreen: false,
+            fullscreen: conf.fullscreen,
+            windowed_rect: None,
             dpi_aware: false,
             window_resizable: conf.window_resizable,
             cursor_grabbed: false,
