@@ -209,33 +209,42 @@ pub unsafe fn create_egl_context(
     assert!(cfg_count > 0);
     assert!(cfg_count <= 32);
 
-    // find config with 8-bit rgb buffer if available, ndk sample does not trust egl spec
+    // find config with 8-bit rgb + 8-bit stencil buffer if available (needed for UI stencil clipping)
     let mut config: EGLConfig = null_mut();
-    let mut exact_cfg_found = false;
-    for c in &mut available_cfgs[0..cfg_count] {
+    let mut fallback_rgb_cfg: EGLConfig = null_mut();
+    for c in &mut available_cfgs[0..cfg_count as usize] {
         let mut r: i32 = 0;
         let mut g: i32 = 0;
         let mut b: i32 = 0;
         let mut a: i32 = 0;
         let mut d: i32 = 0;
+        let mut s: i32 = 0;
         if (egl.eglGetConfigAttrib)(display, *c, EGL_RED_SIZE as _, &mut r) == 1
             && (egl.eglGetConfigAttrib)(display, *c, EGL_GREEN_SIZE as _, &mut g) == 1
             && (egl.eglGetConfigAttrib)(display, *c, EGL_BLUE_SIZE as _, &mut b) == 1
             && (egl.eglGetConfigAttrib)(display, *c, EGL_ALPHA_SIZE as _, &mut a) == 1
             && (egl.eglGetConfigAttrib)(display, *c, EGL_DEPTH_SIZE as _, &mut d) == 1
-            && r == 8
-            && g == 8
-            && b == 8
+            && (egl.eglGetConfigAttrib)(display, *c, EGL_STENCIL_SIZE as _, &mut s) == 1
             && (alpha_size == 0 || a == alpha_size as _)
-            && d == 16
         {
-            exact_cfg_found = true;
-            config = *c;
-            break;
+            if r == 8 && g == 8 && b == 8 && d >= 16 && s == 8 {
+                config = *c;
+                break;
+            }
+            if config.is_null() && s == 8 {
+                config = *c;
+            }
+            if fallback_rgb_cfg.is_null() && r == 8 && g == 8 && b == 8 && d >= 16 {
+                fallback_rgb_cfg = *c;
+            }
         }
     }
-    if !exact_cfg_found {
-        config = available_cfgs[0];
+    if config.is_null() {
+        config = if !fallback_rgb_cfg.is_null() {
+            fallback_rgb_cfg
+        } else {
+            available_cfgs[0]
+        };
     }
     let ctx_attributes = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
     let context = (egl.eglCreateContext)(
