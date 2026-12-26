@@ -45,52 +45,29 @@ pub struct XIRawEvent {
     pub raw_values: *mut libc::c_double,
 }
 
-type XQueryExtension = fn(
-    _: *mut Display,
-    _: *const libc::c_char,
-    _: *mut libc::c_int,
-    _: *mut libc::c_int,
-    _: *mut libc::c_int,
-) -> libc::c_int;
-type XIQueryVersion = fn(
-    dpy: *mut Display,
-    major_version_inout: *mut libc::c_int,
-    minor_version_inout: *mut libc::c_int,
-) -> libc::c_int;
-type XISelectEvents =
-    fn(dpy: *mut Display, win: Window, masks: *mut XIEventMask, num_masks: libc::c_int);
-type XGetEventData = fn(_: *mut Display, _: *mut libx11::XGenericEventCookie) -> libc::c_int;
-type XFreeEventData = fn(_: *mut Display, _: *mut libx11::XGenericEventCookie);
-
-pub struct LibXi {
-    _module: crate::native::module::Module,
-    _XQueryExtension: XQueryExtension,
-    XIQueryVersion: XIQueryVersion,
-    XISelectEvents: XISelectEvents,
-    XGetEventData: XGetEventData,
-    XFreeEventData: XFreeEventData,
-}
+use core::ffi::{c_char, c_int};
+crate::declare_module!(
+    LibXi,
+    "libXi.so",
+    "libXi.so.6",
+    ...
+    ...
+    pub fn XQueryExtension(*mut Display, *const c_char, *mut c_int, *mut c_int, *mut c_int) -> c_int,
+    pub fn XIQueryVersion(*mut Display, *mut c_int, *mut c_int) -> c_int,
+    pub fn XISelectEvents(*mut Display, Window, *mut XIEventMask, c_int),
+    pub fn XGetEventData(*mut Display, *mut libx11::XGenericEventCookie) -> c_int,
+    pub fn XFreeEventData(*mut Display, *mut libx11::XGenericEventCookie),
+    ...
+    ...
+    pub xi_extension_opcode: Option<i32>,
+);
 
 impl LibXi {
-    pub fn try_load() -> Option<LibXi> {
-        crate::native::module::Module::load("libXi.so")
-            .or_else(|_| crate::native::module::Module::load("libXi.so.6"))
-            .map(|module| LibXi {
-                _XQueryExtension: module.get_symbol("XQueryExtension").unwrap(),
-                XIQueryVersion: module.get_symbol("XIQueryVersion").unwrap(),
-                XISelectEvents: module.get_symbol("XISelectEvents").unwrap(),
-                XGetEventData: module.get_symbol("XGetEventData").unwrap(),
-                XFreeEventData: module.get_symbol("XFreeEventData").unwrap(),
-                _module: module,
-            })
-            .ok()
-    }
-
     pub unsafe fn query_xi_extension(
         &mut self,
         libx11: &mut libx11::LibX11,
         display: *mut Display,
-    ) -> Option<i32> {
+    ) {
         let mut ev = 0;
         let mut err = 0;
         let mut xi_opcode = 0;
@@ -103,14 +80,14 @@ impl LibXi {
             &mut err,
         ) == 0
         {
-            return None;
+            return;
         }
 
         // check the version of XInput
         let mut major = 2;
         let mut minor = 3;
         if (self.XIQueryVersion)(display, &mut major, &mut minor) != 0 {
-            return None;
+            return;
         }
 
         // select events to listen
@@ -120,6 +97,7 @@ impl LibXi {
             mask_len: ::std::mem::size_of::<libc::c_int>() as _,
             mask: &mut mask as *mut _ as *mut _,
         };
+
         (self.XISelectEvents)(
             display,
             // this weird pointers is macro expansion of DefaultRootWindow(display)
@@ -130,7 +108,7 @@ impl LibXi {
             &mut masks,
             1 as libc::c_int,
         );
-        Some(xi_opcode)
+        self.xi_extension_opcode = Some(xi_opcode);
     }
 
     /// Get mouse delta from XI_RawMotion's event XGenericEventCookie data
@@ -143,10 +121,12 @@ impl LibXi {
 
         (self.XGetEventData)(display, xcookie);
 
-        let raw_event = (*xcookie).data as *mut xi_input::XIRawEvent;
+        let raw_event = xcookie.data as *mut xi_input::XIRawEvent;
 
-        let dx = *(*raw_event).raw_values;
-        let dy = *(*raw_event).raw_values.offset(1);
+        // Data returned from Xlib is not guaranteed to be aligned
+        let ptr = (*raw_event).raw_values as *const f64;
+        let dx = std::ptr::read_unaligned(ptr);
+        let dy = std::ptr::read_unaligned(ptr.add(1));
 
         (self.XFreeEventData)(display, &mut (*xcookie) as *mut _);
 

@@ -1,22 +1,22 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
-pub type GLenum = ::std::os::raw::c_uint;
-pub type GLboolean = ::std::os::raw::c_uchar;
-pub type GLbitfield = ::std::os::raw::c_uint;
-pub type GLvoid = ::std::os::raw::c_void;
-pub type GLbyte = ::std::os::raw::c_schar;
-pub type GLshort = ::std::os::raw::c_short;
-pub type GLint = ::std::os::raw::c_int;
-pub type GLubyte = ::std::os::raw::c_uchar;
-pub type GLushort = ::std::os::raw::c_ushort;
-pub type GLuint = ::std::os::raw::c_uint;
-pub type GLuint64 = ::std::os::raw::c_ulonglong;
-pub type GLsizei = ::std::os::raw::c_int;
-pub type GLchar = ::std::os::raw::c_char;
+pub type GLenum = ::core::ffi::c_uint;
+pub type GLboolean = ::core::ffi::c_uchar;
+pub type GLbitfield = ::core::ffi::c_uint;
+pub type GLvoid = ::core::ffi::c_void;
+pub type GLbyte = ::core::ffi::c_schar;
+pub type GLshort = ::core::ffi::c_short;
+pub type GLint = ::core::ffi::c_int;
+pub type GLubyte = ::core::ffi::c_uchar;
+pub type GLushort = ::core::ffi::c_ushort;
+pub type GLuint = ::core::ffi::c_uint;
+pub type GLuint64 = ::core::ffi::c_ulonglong;
+pub type GLsizei = ::core::ffi::c_int;
+pub type GLchar = ::core::ffi::c_char;
 
-pub type khronos_ssize_t = ::std::os::raw::c_long;
-pub type khronos_usize_t = ::std::os::raw::c_ulong;
-pub type khronos_intptr_t = ::std::os::raw::c_long;
+pub type khronos_ssize_t = ::core::ffi::c_long;
+pub type khronos_usize_t = ::core::ffi::c_ulong;
+pub type khronos_intptr_t = ::core::ffi::c_long;
 
 pub type GLsizeiptr = khronos_ssize_t;
 pub type GLintptr = khronos_intptr_t;
@@ -138,6 +138,8 @@ pub const GL_LEQUAL: u32 = 0x0203;
 pub const GL_STENCIL_TEST: u32 = 0x0B90;
 pub const GL_DITHER: u32 = 0x0BD0;
 pub const GL_DEPTH_COMPONENT16: u32 = 0x81A5;
+pub const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
+pub const GL_DEPTH_COMPONENT32: u32 = 0x81A7;
 pub const GL_EQUAL: u32 = 0x0202;
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
 pub const GL_RGB5: u32 = 0x8050;
@@ -248,6 +250,13 @@ pub const GL_QUERY_RESULT: u32 = 34918;
 pub const GL_QUERY_RESULT_AVAILABLE: u32 = 34919;
 pub const GL_VENDOR: u32 = 0x1F00;
 pub const GL_VERSION: u32 = 0x1F02;
+pub const GL_SHADING_LANGUAGE_VERSION: GLenum = 0x8B8C;
+pub const GL_FRONT_AND_BACK: GLenum = 0x0408;
+pub const GL_FILL: GLenum = 0x1B02;
+pub const GL_LINE: GLenum = 0x1B01;
+pub const GL_TEXTURE_BASE_LEVEL: GLenum = 0x813C;
+pub const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
+pub const GL_TEXTURE_CUBE_MAP_SEAMLESS: GLenum = 0x884F;
 
 pub const WGL_NUMBER_PIXEL_FORMATS_ARB: u32 = 0x2000;
 pub const WGL_SUPPORT_OPENGL_ARB: u32 = 0x2010;
@@ -312,6 +321,7 @@ macro_rules! gl_loader {
         }
 
         $(
+            #[allow(clippy::too_many_arguments)]
             pub unsafe fn $fn($($arg: $t),*) -> $res {
                 __pfns::$fn.unwrap()( $($arg),* )
             }
@@ -329,6 +339,7 @@ macro_rules! gl_loader {
 }
 
 gl_loader!(
+    fn glGetStringi(name: GLenum, index: GLuint) -> *const GLubyte,
     fn glGetString(name: GLenum) -> *const GLubyte,
     fn glFramebufferTextureLayer(
         target: GLenum,
@@ -340,6 +351,9 @@ gl_loader!(
     fn glGenFramebuffers(n: GLsizei, framebuffers: *mut GLuint) -> (),
     fn glBindFramebuffer(target: GLenum, framebuffer: GLuint) -> (),
     fn glBindRenderbuffer(target: GLenum, renderbuffer: GLuint) -> (),
+    fn glClearBufferfi(buffer: GLenum, drawbuffer: GLint, depth: GLfloat, stencil: GLint) -> (),
+    fn glClearBufferfv(buffer: GLenum, drawbuffer: GLint, value: *const GLfloat) -> (),
+    fn glClearBufferuiv(buffer: GLenum, drawbuffer: GLint, value: *const GLuint) -> (),
     fn glDeleteRenderbuffers(n: GLsizei, renderbuffers: *const GLuint) -> (),
     fn glUniform4fv(location: GLint, count: GLsizei, value: *const GLfloat) -> (),
     fn glUniform3fv(location: GLint, count: GLsizei, value: *const GLfloat) -> (),
@@ -388,14 +402,13 @@ gl_loader!(
         width: GLsizei,
         height: GLsizei
     ) -> (),
-    fn glGenerateMipmap(target: GLenum) -> (),
     fn glDrawBuffers(n: GLsizei, bufs: *const GLenum) -> (),
     fn glVertexAttribDivisor(index: GLuint, divisor: GLuint) -> (),
     fn glBufferSubData(
         target: GLenum,
         offset: GLintptr,
         size: GLsizeiptr,
-        data: *const ::std::os::raw::c_void
+        data: *const ::core::ffi::c_void
     ) -> (),
     fn glGenBuffers(n: GLsizei, buffers: *mut GLuint) -> (),
     fn glCheckFramebufferStatus(target: GLenum) -> GLenum,
@@ -522,7 +535,7 @@ gl_loader!(
         mode: GLenum,
         count: GLsizei,
         type_: GLenum,
-        indices: *const ::std::os::raw::c_void,
+        indices: *const ::core::ffi::c_void,
         instancecount: GLsizei
     ) -> (),
     fn glVertexAttribPointer(
@@ -531,7 +544,14 @@ gl_loader!(
         type_: GLenum,
         normalized: GLboolean,
         stride: GLsizei,
-        pointer: *const ::std::os::raw::c_void
+        pointer: *const ::core::ffi::c_void
+    ) -> (),
+    fn glVertexAttribIPointer(
+        index: GLuint,
+        size: GLint,
+        type_: GLenum,
+        stride: GLsizei,
+        pointer: *const ::core::ffi::c_void
     ) -> (),
     fn glDisable(cap: GLenum) -> (),
     fn glColorMask(red: GLboolean, green: GLboolean, blue: GLboolean, alpha: GLboolean) -> (),
@@ -551,7 +571,7 @@ gl_loader!(
     fn glBufferData(
         target: GLenum,
         size: GLsizeiptr,
-        data: *const ::std::os::raw::c_void,
+        data: *const ::core::ffi::c_void,
         usage: GLenum
     ) -> (),
     fn glBlendFuncSeparate(
@@ -560,6 +580,7 @@ gl_loader!(
         sfactorAlpha: GLenum,
         dfactorAlpha: GLenum
     ) -> (),
+    fn glGenerateMipmap(target: GLenum) -> (),
     fn glTexParameteri(target: GLenum, pname: GLenum, param: GLint) -> (),
     fn glGetIntegerv(pname: GLenum, params: *mut GLint) -> (),
     fn glEnable(cap: GLenum) -> (),
@@ -578,6 +599,7 @@ gl_loader!(
     fn glStencilMask(mask: GLuint) -> (),
     fn glStencilMaskSeparate(face: GLenum, mask: GLuint) -> (),
     fn glAttachShader(program: GLuint, shader: GLuint) -> (),
+    fn glDetachShader(program: GLuint, shader: GLuint) -> (),
     fn glGetError() -> GLenum,
     fn glClearColor(red: GLclampf, green: GLclampf, blue: GLclampf, alpha: GLclampf) -> (),
     fn glBlendColor(red: GLclampf, green: GLclampf, blue: GLclampf, alpha: GLclampf) -> (),
@@ -629,7 +651,8 @@ gl_loader!(
     fn glFlush() -> (),
     fn glFinish() -> (),
     fn glMapBuffer(target: GLenum, access: GLenum) -> *const GLubyte,
-    fn glUnmapBuffer(target: GLenum) -> ()
+    fn glUnmapBuffer(target: GLenum) -> (),
+    fn glPolygonMode(face: GLenum, mode: GLenum) -> ()
 );
 
 // note that glGetString only works after first glSwapBuffer,
@@ -640,7 +663,6 @@ pub unsafe fn is_gl2() -> bool {
         .to_str()
         .unwrap();
 
-    println!("GL_VERSION: {}", version_string);
     version_string.is_empty()
         || version_string.starts_with("2")
         || version_string.starts_with("OpenGL ES 2")

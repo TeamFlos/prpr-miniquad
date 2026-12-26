@@ -11,11 +11,70 @@ use crate::{
 };
 
 pub fn nsstring_to_string(string: ObjcId) -> String {
+    if string.is_null() {
+        return String::new();
+    }
     unsafe {
-        let utf8_string: *const std::os::raw::c_uchar = msg_send![string, UTF8String];
+        let utf8_string: *const core::ffi::c_uchar = msg_send![string, UTF8String];
+        if utf8_string.is_null() {
+            return String::new();
+        }
         let utf8_len: usize = msg_send![string, lengthOfBytesUsingEncoding: UTF8_ENCODING];
         let slice = std::slice::from_raw_parts(utf8_string, utf8_len);
-        std::str::from_utf8_unchecked(slice).to_owned()
+        match std::str::from_utf8(slice) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(slice).into_owned(),
+        }
+    }
+}
+
+pub fn utf16_offset_to_byte_index(s: &str, utf16_offset: usize) -> usize {
+    let mut current_u16 = 0;
+    for (byte_idx, c) in s.char_indices() {
+        if current_u16 >= utf16_offset {
+            return byte_idx;
+        }
+        current_u16 += c.len_utf16();
+    }
+    s.len()
+}
+
+pub fn char_index_to_utf16_offset(s: &str, char_idx: usize) -> usize {
+    let mut current_char = 0;
+    let mut utf16_offset = 0;
+    for c in s.chars() {
+        if current_char >= char_idx {
+            break;
+        }
+        utf16_offset += c.len_utf16();
+        current_char += 1;
+    }
+    utf16_offset
+}
+
+pub fn utf16_offset_to_char_index(s: &str, utf16_offset: usize) -> usize {
+    let mut current_u16 = 0;
+    let mut char_idx = 0;
+    for c in s.chars() {
+        if current_u16 >= utf16_offset {
+            break;
+        }
+        current_u16 += c.len_utf16();
+        char_idx += 1;
+    }
+    char_idx
+}
+
+pub fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> &str {
+    if start_u16 >= end_u16 {
+        return "";
+    }
+    let start_byte = utf16_offset_to_byte_index(s, start_u16);
+    let end_byte = utf16_offset_to_byte_index(s, end_u16);
+    if start_byte <= end_byte && end_byte <= s.len() {
+        &s[start_byte..end_byte]
+    } else {
+        ""
     }
 }
 
@@ -43,15 +102,19 @@ pub fn load_undocumented_cursor(cursor_name: &str) -> ObjcId {
     unsafe {
         let class = class!(NSCursor);
         let sel = Sel::register(cursor_name);
-        let sel: ObjcId = msg_send![class, respondsToSelector: sel];
-        let id: ObjcId = msg_send![class, performSelector: sel];
+        let has_selector: BOOL = msg_send![class, respondsToSelector: sel];
+        let id: ObjcId = if has_selector != NO {
+            msg_send![class, performSelector: sel]
+        } else {
+            msg_send![class, arrowCursor]
+        };
         id
     }
 }
 
 pub unsafe fn ccfstr_from_str(inp: &str) -> CFStringRef {
     let null = format!("{}\0", inp);
-    __CFStringMakeConstantString(null.as_ptr() as *const ::std::os::raw::c_char)
+    __CFStringMakeConstantString(null.as_ptr() as *const ::core::ffi::c_char)
 }
 
 pub unsafe fn cfstring_ref_to_string(cfstring: CFStringRef) -> String {
@@ -67,35 +130,30 @@ pub unsafe fn cfstring_ref_to_string(cfstring: CFStringRef) -> String {
         kCFStringEncodingUTF8,
         0,
         false,
-        0 as *mut u8,
+        std::ptr::null_mut::<u8>(),
         0,
         &mut num_bytes,
     );
     if converted == 0 || num_bytes == 0 {
         return String::new();
     }
-    let mut buffer = Vec::new();
-    buffer.resize(num_bytes as usize, 0u8);
+    let mut buffer = vec![0u8; num_bytes as usize];
     CFStringGetBytes(
         cfstring,
         range,
         kCFStringEncodingUTF8,
         0,
         false,
-        buffer.as_mut_ptr() as *mut u8,
+        buffer.as_mut_ptr(),
         num_bytes,
-        0 as *mut u64,
+        std::ptr::null_mut::<u64>(),
     );
-    if let Ok(val) = String::from_utf8(buffer) {
-        val
-    } else {
-        String::new()
-    }
+    String::from_utf8(buffer).unwrap_or_default()
 }
 
 pub fn load_webkit_cursor(cursor_name_str: &str) -> ObjcId {
     unsafe {
-        static CURSOR_ROOT: &'static str = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors";
+        static CURSOR_ROOT: &str = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/Resources/cursors";
         let cursor_root = str_to_nsstring(CURSOR_ROOT);
         let cursor_name = str_to_nsstring(cursor_name_str);
         let cursor_pdf = str_to_nsstring("cursor.pdf");
@@ -137,7 +195,7 @@ pub fn get_event_char(event: ObjcId) -> Option<char> {
         }
         let chars = nsstring_to_string(characters);
 
-        if chars.len() == 0 {
+        if chars.is_empty() {
             return None;
         }
         Some(chars.chars().next().unwrap())
@@ -155,8 +213,52 @@ pub fn get_event_key_modifier(event: ObjcId) -> KeyMods {
 }
 
 pub fn get_event_keycode(event: ObjcId) -> Option<KeyCode> {
-    let scan_code: std::os::raw::c_ushort = unsafe { msg_send![event, keyCode] };
+    unsafe {
+        let chars_obj: ObjcId = msg_send![event, charactersIgnoringModifiers];
+        if chars_obj != nil {
+            let s = nsstring_to_string(chars_obj);
+            if let Some(ch) = s.chars().next() {
+                let lower = ch.to_ascii_lowercase();
+                if lower >= 'a' && lower <= 'z' {
+                    let code = match lower {
+                        'a' => KeyCode::A,
+                        'b' => KeyCode::B,
+                        'c' => KeyCode::C,
+                        'd' => KeyCode::D,
+                        'e' => KeyCode::E,
+                        'f' => KeyCode::F,
+                        'g' => KeyCode::G,
+                        'h' => KeyCode::H,
+                        'i' => KeyCode::I,
+                        'j' => KeyCode::J,
+                        'k' => KeyCode::K,
+                        'l' => KeyCode::L,
+                        'm' => KeyCode::M,
+                        'n' => KeyCode::N,
+                        'o' => KeyCode::O,
+                        'p' => KeyCode::P,
+                        'q' => KeyCode::Q,
+                        'r' => KeyCode::R,
+                        's' => KeyCode::S,
+                        't' => KeyCode::T,
+                        'u' => KeyCode::U,
+                        'v' => KeyCode::V,
+                        'w' => KeyCode::W,
+                        'x' => KeyCode::X,
+                        'y' => KeyCode::Y,
+                        'z' => KeyCode::Z,
+                        _ => unreachable!(),
+                    };
+                    return Some(code);
+                }
+            }
+        }
+    }
 
+    let scan_code: core::ffi::c_ushort = unsafe { msg_send![event, keyCode] };
+
+    // Check mapping here
+    // https://boredzo.org/blog/archives/2007-05-22/virtual-key-codes
     Some(match scan_code {
         0x00 => KeyCode::A,
         0x01 => KeyCode::S,
@@ -200,7 +302,7 @@ pub fn get_event_keycode(event: ObjcId) -> Option<KeyCode> {
         0x27 => KeyCode::Apostrophe,
         0x28 => KeyCode::K,
         0x29 => KeyCode::Semicolon,
-        0x2a => KeyCode::Apostrophe,
+        0x2a => KeyCode::Backslash,
         0x2b => KeyCode::Comma,
         0x2c => KeyCode::Slash,
         0x2d => KeyCode::N,
@@ -208,7 +310,7 @@ pub fn get_event_keycode(event: ObjcId) -> Option<KeyCode> {
         0x2f => KeyCode::Period,
         0x30 => KeyCode::Tab,
         0x31 => KeyCode::Space,
-        0x32 => KeyCode::Backslash,
+        0x32 => KeyCode::GraveAccent,
         0x33 => KeyCode::Backspace,
         //0x34 => unkown,
         0x35 => KeyCode::Escape,
@@ -295,7 +397,8 @@ pub fn get_event_keycode(event: ObjcId) -> Option<KeyCode> {
 pub fn keycode_to_menu_key(keycode: KeyCode, shift: bool) -> &'static str {
     if !shift {
         match keycode {
-            KeyCode::Apostrophe => "`",
+            KeyCode::GraveAccent => "`",
+            KeyCode::Apostrophe => "'",
             KeyCode::Key0 => "0",
             KeyCode::Key1 => "1",
             KeyCode::Key2 => "2",
@@ -348,19 +451,20 @@ pub fn keycode_to_menu_key(keycode: KeyCode, shift: bool) -> &'static str {
         }
     } else {
         match keycode {
-            //KeyCode::Backtick => "~",
-            KeyCode::Key0 => "!",
-            KeyCode::Key1 => "@",
-            KeyCode::Key2 => "#",
-            KeyCode::Key3 => "$",
-            KeyCode::Key4 => "%",
-            KeyCode::Key5 => "^",
-            KeyCode::Key6 => "&",
-            KeyCode::Key7 => "*",
-            KeyCode::Key8 => "(",
-            KeyCode::Key9 => ")",
+            KeyCode::GraveAccent => "~",
+            KeyCode::Apostrophe => "\"",
+            KeyCode::Key0 => ")",
+            KeyCode::Key1 => "!",
+            KeyCode::Key2 => "@",
+            KeyCode::Key3 => "#",
+            KeyCode::Key4 => "$",
+            KeyCode::Key5 => "%",
+            KeyCode::Key6 => "^",
+            KeyCode::Key7 => "&",
+            KeyCode::Key8 => "*",
+            KeyCode::Key9 => "(",
             KeyCode::Minus => "_",
-            KeyCode::Equal => "=",
+            KeyCode::Equal => "+",
 
             KeyCode::Q => "Q",
             KeyCode::W => "W",
@@ -385,7 +489,7 @@ pub fn keycode_to_menu_key(keycode: KeyCode, shift: bool) -> &'static str {
             KeyCode::K => "K",
             KeyCode::L => "L",
             KeyCode::Semicolon => ":",
-            KeyCode::Slash => "\"",
+            KeyCode::Slash => "?",
             KeyCode::Backslash => "|",
 
             KeyCode::Z => "Z",
@@ -395,18 +499,19 @@ pub fn keycode_to_menu_key(keycode: KeyCode, shift: bool) -> &'static str {
             KeyCode::B => "B",
             KeyCode::N => "N",
             KeyCode::M => "M",
-            KeyCode::Comma => ",",
-            KeyCode::Period => ".k",
+            KeyCode::Comma => "<",
+            KeyCode::Period => ">",
             _ => "",
         }
     }
 }
 
-pub unsafe fn superclass<'a>(this: &'a Object) -> &'a Class {
+pub unsafe fn superclass(this: &Object) -> &Class {
     let superclass: ObjcId = msg_send![this, superclass];
     &*(superclass as *const _)
 }
 
+#[cfg(target_os = "macos")]
 pub fn bottom_left_to_top_left(rect: NSRect) -> f64 {
     let height = unsafe { CGDisplayPixelsHigh(CGMainDisplayID()) };
     height as f64 - (rect.origin.y + rect.size.height)
@@ -433,6 +538,9 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
         CursorIcon::EWResize => load_native_cursor("resizeLeftRightCursor"),
         CursorIcon::NSResize => load_native_cursor("resizeUpDownCursor"),
 
+        CursorIcon::NESWResize => load_undocumented_cursor("_windowResizeNorthEastSouthWestCursor"),
+        CursorIcon::NWSEResize => load_undocumented_cursor("_windowResizeNorthWestSouthEastCursor"),
+
         // Undocumented cursors: https://stackoverflow.com/a/46635398/5435443
         // Unfortunately undocumented cursors requires NSTracking areas that
         // we do not use yet.
@@ -440,9 +548,6 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
         // CursorIcon::Help => load_undocumented_cursor("_helpCursor"),
         // //CursorIcon::ZoomIn => load_undocumented_cursor("_zoomInCursor"),
         // //CursorIcon::ZoomOut => load_undocumented_cursor("_zoomOutCursor"),
-
-        // CursorIcon::NESWResize => load_undocumented_cursor("_windowResizeNorthEastSouthWestCursor"),
-        // CursorIcon::NWSEResize => load_undocumented_cursor("_windowResizeNorthWestSouthEastCursor"),
 
         // // While these are available, the former just loads a white arrow,
         // // and the latter loads an ugly deflated beachball!
@@ -468,21 +573,21 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 //         {
 //             #[repr(C)]
 //             struct BlockDescriptor {
-//                 reserved: std::os::raw::c_ulong,
-//                 size: std::os::raw::c_ulong,
-//                 copy_helper: extern "C" fn(*mut std::os::raw::c_void, *const std::os::raw::c_void),
-//                 dispose_helper: extern "C" fn(*mut std::os::raw::c_void),
+//                 reserved: core::ffi::c_ulong,
+//                 size: core::ffi::c_ulong,
+//                 copy_helper: extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void),
+//                 dispose_helper: extern "C" fn(*mut core::ffi::c_void),
 //             }
 
 //             static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
 //                 reserved: 0,
-//                 size: mem::size_of::<BlockLiteral>() as std::os::raw::c_ulong,
+//                 size: mem::size_of::<BlockLiteral>() as core::ffi::c_ulong,
 //                 copy_helper,
 //                 dispose_helper,
 //             };
 
 //             #[allow(unused_unsafe)]
-//             extern "C" fn copy_helper(dst: *mut std::os::raw::c_void, src: *const std::os::raw::c_void) {
+//             extern "C" fn copy_helper(dst: *mut core::ffi::c_void, src: *const core::ffi::c_void) {
 //                 unsafe {
 //                     ptr::write(
 //                         &mut (*(dst as *mut BlockLiteral)).inner as *mut _,
@@ -492,7 +597,7 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 //             }
 
 //             #[allow(unused_unsafe)]
-//             extern "C" fn dispose_helper(src: *mut std::os::raw::c_void) {
+//             extern "C" fn dispose_helper(src: *mut core::ffi::c_void) {
 //                 unsafe {
 //                     ptr::drop_in_place(src as *mut BlockLiteral);
 //                 }
@@ -506,9 +611,9 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 
 //             #[repr(C)]
 //             struct BlockLiteral {
-//                 isa: *const std::os::raw::c_void,
-//                 flags: std::os::raw::c_int,
-//                 reserved: std::os::raw::c_int,
+//                 isa: *const core::ffi::c_void,
+//                 flags: core::ffi::c_int,
+//                 reserved: core::ffi::c_int,
 //                 invoke: extern "C" fn(*mut BlockLiteral, $ ( $ arg_ty), *) $ ( -> $ return_ty) ?,
 //                 descriptor: *const BlockDescriptor,
 //                 inner: ::std::sync::Arc<::std::sync::Mutex<dyn Fn( $ ( $ arg_ty), *) $ ( -> $ return_ty) ? >>,
@@ -516,7 +621,7 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 
 //             #[allow(unused_unsafe)]
 //             BlockLiteral {
-//                 isa: unsafe {_NSConcreteStackBlock.as_ptr() as *const std::os::raw::c_void},
+//                 isa: unsafe {_NSConcreteStackBlock.as_ptr() as *const core::ffi::c_void},
 //                 flags: 1 << 25,
 //                 reserved: 0,
 //                 invoke,
@@ -534,9 +639,9 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 //         {
 //             #[repr(C)]
 //             struct BlockLiteral {
-//                 isa: *const std::os::raw::c_void,
-//                 flags: std::os::raw::c_int,
-//                 reserved: std::os::raw::c_int,
+//                 isa: *const core::ffi::c_void,
+//                 flags: core::ffi::c_int,
+//                 reserved: core::ffi::c_int,
 //                 invoke: extern "C" fn(*mut BlockLiteral, $ ( $ arg_ty), *) $ ( -> $ return_ty) ?,
 //             }
 
@@ -545,6 +650,18 @@ pub fn load_mouse_cursor(cursor: CursorIcon) -> ObjcId {
 //         }
 //     }
 // }
+
+macro_rules! msg_send_ {
+    ($obj:expr, $name:ident) => ({
+        let res: ObjcId = msg_send!($obj, $name);
+        res
+    });
+    ($obj:expr, $($name:ident : $arg:expr)+) => ({
+        let res: ObjcId = msg_send!($obj, $($name: $arg)*);
+        res
+    });
+}
+pub(crate) use msg_send_;
 
 pub extern "C" fn yes(_: &Object, _: Sel) -> BOOL {
     YES

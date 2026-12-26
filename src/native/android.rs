@@ -1,13 +1,14 @@
 use crate::{
-    event::{EventHandler, KeyCode, TouchPhase},
-    native::egl::{self, LibEgl},
-    native::NativeDisplay,
-    GraphicsContext,
+    event::{EventHandler, KeyCode, KeyMods, TouchPhase},
+    native::{
+        egl::{self, LibEgl},
+        NativeDisplayData,
+    },
 };
 
-use std::{cell::RefCell, sync::mpsc, thread};
+use std::{cell::RefCell, sync::mpsc, thread, time::Duration};
 
-pub use crate::gl::{self, *};
+pub use crate::native::gl::{self, *};
 
 mod keycodes;
 
@@ -42,7 +43,6 @@ extern "C" {
 #[derive(Debug)]
 enum Message {
     SurfaceChanged {
-        window: *mut ndk_sys::ANativeWindow,
         width: i32,
         height: i32,
     },
@@ -69,6 +69,18 @@ enum Message {
     Pause,
     Resume,
     Destroy,
+    ImePreedit(String),
+    ImeCommit(Option<String>),
+    ImeStateChanged {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+        composing_start: Option<usize>,
+        composing_end: Option<usize>,
+        element_id: u64,
+    },
+    ImeAction(i32),
+    Request(crate::native::Request),
 }
 unsafe impl Send for Message {}
 
@@ -79,94 +91,14 @@ thread_local! {
 fn send_message(message: Message) {
     MESSAGES_TX.with(|tx| {
         let mut tx = tx.borrow_mut();
-        let _ = tx.as_mut().unwrap().send(message);
+        tx.as_mut().unwrap().send(message).unwrap();
     })
 }
 
-static mut ACTIVITY: ndk_sys::jobject = std::ptr::null_mut();
+pub static mut ACTIVITY: ndk_sys::jobject = std::ptr::null_mut();
 static mut VM: *mut ndk_sys::JavaVM = std::ptr::null_mut();
 
-struct AndroidDisplay {
-    screen_width: f32,
-    screen_height: f32,
-    fullscreen: bool,
-}
-
-impl NativeDisplay for AndroidDisplay {
-    fn screen_size(&self) -> (f32, f32) {
-        (self.screen_width as _, self.screen_height as _)
-    }
-    fn dpi_scale(&self) -> f32 {
-        1.
-    }
-    fn high_dpi(&self) -> bool {
-        true
-    }
-    fn order_quit(&mut self) {
-        unsafe {
-            let env = attach_jni_env();
-
-            let get_method_id = (**env).GetMethodID.unwrap();
-            let get_object_class = (**env).GetObjectClass.unwrap();
-            let call_void_method = (**env).CallVoidMethod.unwrap();
-
-            let mid = (get_method_id)(
-                env,
-                get_object_class(env, ACTIVITY),
-                b"finish\0".as_ptr() as _,
-                b"()V\0".as_ptr() as _,
-            );
-            (call_void_method)(env, ACTIVITY, mid);
-        }
-    }
-    fn request_quit(&mut self) {}
-    fn cancel_quit(&mut self) {}
-    fn set_cursor_grab(&mut self, _grab: bool) {}
-    fn show_mouse(&mut self, _shown: bool) {}
-    fn set_mouse_cursor(&mut self, _cursor: crate::CursorIcon) {}
-    fn set_window_size(&mut self, _new_width: u32, _new_height: u32) {}
-    fn set_fullscreen(&mut self, fullscreen: bool) {
-        unsafe {
-            let env = attach_jni_env();
-            set_full_screen(env, fullscreen);
-        }
-        self.fullscreen = fullscreen;
-    }
-    fn clipboard_get(&mut self) -> Option<String> {
-        None
-    }
-    fn clipboard_set(&mut self, data: &str) {
-        unsafe {
-            let env = crate::native::attach_jni_env();
-            let ctx = ndk_context::android_context().context();
-            let class = (**env).GetObjectClass.unwrap()(env, ctx);
-            let method = (**env).GetMethodID.unwrap()(
-                env,
-                class,
-                b"copy\0".as_ptr() as _,
-                b"(Ljava/lang/String;)V\0".as_ptr() as _,
-            );
-            let data = std::ffi::CString::new(data.to_owned()).unwrap();
-            (**env).CallVoidMethod.unwrap()(
-                env,
-                ctx,
-                method,
-                (**env).NewStringUTF.unwrap()(env, data.as_ptr()),
-            );
-        }
-    }
-    fn show_keyboard(&mut self, show: bool) {
-        unsafe {
-            let env = attach_jni_env();
-            ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
-        }
-    }
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-}
-
-pub unsafe fn console_debug(msg: *const ::std::os::raw::c_char) {
+pub unsafe fn console_debug(msg: *const ::core::ffi::c_char) {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_DEBUG as _,
         b"SAPP\0".as_ptr() as _,
@@ -174,7 +106,7 @@ pub unsafe fn console_debug(msg: *const ::std::os::raw::c_char) {
     );
 }
 
-pub unsafe fn console_info(msg: *const ::std::os::raw::c_char) {
+pub unsafe fn console_info(msg: *const ::core::ffi::c_char) {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_INFO as _,
         b"SAPP\0".as_ptr() as _,
@@ -182,7 +114,7 @@ pub unsafe fn console_info(msg: *const ::std::os::raw::c_char) {
     );
 }
 
-pub unsafe fn console_warn(msg: *const ::std::os::raw::c_char) {
+pub unsafe fn console_warn(msg: *const ::core::ffi::c_char) {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_WARN as _,
         b"SAPP\0".as_ptr() as _,
@@ -190,7 +122,7 @@ pub unsafe fn console_warn(msg: *const ::std::os::raw::c_char) {
     );
 }
 
-pub unsafe fn console_error(msg: *const ::std::os::raw::c_char) {
+pub unsafe fn console_error(msg: *const ::core::ffi::c_char) {
     ndk_sys::__android_log_write(
         ndk_sys::android_LogPriority_ANDROID_LOG_ERROR as _,
         b"SAPP\0".as_ptr() as _,
@@ -208,26 +140,27 @@ pub unsafe fn console_error(msg: *const ::std::os::raw::c_char) {
 
 struct MainThreadState {
     libegl: LibEgl,
-    context: GraphicsContext,
     egl_display: egl::EGLDisplay,
     egl_config: egl::EGLConfig,
     egl_context: egl::EGLContext,
     surface: egl::EGLSurface,
-    display: AndroidDisplay,
     window: *mut ndk_sys::ANativeWindow,
     event_handler: Box<dyn EventHandler>,
     quit: bool,
+    fullscreen: bool,
+    update_requested: bool,
+    keymods: KeyMods,
 }
 
 impl MainThreadState {
     unsafe fn destroy_surface(&mut self) {
-        (self.libegl.eglMakeCurrent.unwrap())(
+        (self.libegl.eglMakeCurrent)(
             self.egl_display,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        (self.libegl.eglDestroySurface.unwrap())(self.egl_display, self.surface);
+        (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
         self.surface = std::ptr::null_mut();
     }
 
@@ -240,7 +173,7 @@ impl MainThreadState {
             self.destroy_surface();
         }
 
-        self.surface = (self.libegl.eglCreateWindowSurface.unwrap())(
+        self.surface = (self.libegl.eglCreateWindowSurface)(
             self.egl_display,
             self.egl_config,
             window as _,
@@ -249,7 +182,7 @@ impl MainThreadState {
 
         assert!(!self.surface.is_null());
 
-        let res = (self.libegl.eglMakeCurrent.unwrap())(
+        let res = (self.libegl.eglMakeCurrent)(
             self.egl_display,
             self.surface,
             self.surface,
@@ -267,22 +200,13 @@ impl MainThreadState {
             Message::SurfaceDestroyed => unsafe {
                 self.destroy_surface();
             },
-            Message::SurfaceChanged {
-                window,
-                width,
-                height,
-            } => {
-                unsafe {
-                    self.update_surface(window);
+            Message::SurfaceChanged { width, height } => {
+                {
+                    let mut d = crate::native_display().lock().unwrap();
+                    d.screen_width = width as _;
+                    d.screen_height = height as _;
                 }
-
-                self.display.screen_width = width as _;
-                self.display.screen_height = height as _;
-                self.event_handler.resize_event(
-                    self.context.with_display(&mut self.display),
-                    width as _,
-                    height as _,
-                );
+                self.event_handler.resize_event(width as _, height as _);
             }
             Message::Touch {
                 phase,
@@ -291,71 +215,133 @@ impl MainThreadState {
                 y,
                 time,
             } => {
-                self.event_handler.touch_event(
-                    self.context.with_display(&mut self.display),
-                    phase,
-                    touch_id,
-                    x,
-                    y,
-                    time as f64 / 1000.,
-                );
+                self.event_handler.touch_event(phase, touch_id, x, y, time as f64 / 1000.);
             }
             Message::Character { character } => {
                 if let Some(character) = char::from_u32(character) {
-                    self.event_handler.char_event(
-                        self.context.with_display(&mut self.display),
-                        character,
-                        Default::default(),
-                        false,
-                    );
+                    self.event_handler
+                        .char_event(character, Default::default(), false);
                 }
             }
             Message::KeyDown { keycode } => {
-                self.event_handler.key_down_event(
-                    self.context.with_display(&mut self.display),
-                    keycode,
-                    Default::default(),
-                    false,
-                );
+                match keycode {
+                    KeyCode::LeftShift | KeyCode::RightShift => self.keymods.shift = true,
+                    KeyCode::LeftControl | KeyCode::RightControl => self.keymods.ctrl = true,
+                    KeyCode::LeftAlt | KeyCode::RightAlt => self.keymods.alt = true,
+                    KeyCode::LeftSuper | KeyCode::RightSuper => self.keymods.logo = true,
+                    _ => {}
+                }
+                self.event_handler
+                    .key_down_event(keycode, self.keymods, false);
             }
             Message::KeyUp { keycode } => {
-                self.event_handler.key_up_event(
-                    self.context.with_display(&mut self.display),
-                    keycode,
-                    Default::default(),
-                );
+                match keycode {
+                    KeyCode::LeftShift | KeyCode::RightShift => self.keymods.shift = false,
+                    KeyCode::LeftControl | KeyCode::RightControl => self.keymods.ctrl = false,
+                    KeyCode::LeftAlt | KeyCode::RightAlt => self.keymods.alt = false,
+                    KeyCode::LeftSuper | KeyCode::RightSuper => self.keymods.logo = false,
+                    _ => {}
+                }
+                self.event_handler.key_up_event(keycode, self.keymods);
             }
-            Message::Pause => self
-                .event_handler
-                .window_minimized_event(self.context.with_display(&mut self.display)),
+            Message::ImePreedit(text) => {
+                let cursor_pos = text.encode_utf16().count();
+                self.event_handler.on_ime_preedit(&text, cursor_pos);
+            }
+            Message::ImeCommit(text) => {
+                self.event_handler.on_ime_commit(text.as_deref());
+            }
+            Message::ImeStateChanged { text, selection_start, selection_end, composing_start, composing_end, element_id } => {
+                self.event_handler.on_ime_state_changed(&text, selection_start, selection_end, composing_start, composing_end, element_id);
+            }
+            Message::ImeAction(_action_code) => {
+                self.event_handler.key_down_event(KeyCode::Enter, self.keymods, false);
+                self.event_handler.key_up_event(KeyCode::Enter, self.keymods);
+            }
+            Message::Pause => self.event_handler.window_minimized_event(),
             Message::Resume => {
-                if self.display.fullscreen {
+                if self.fullscreen {
                     unsafe {
                         let env = attach_jni_env();
                         set_full_screen(env, true);
                     }
                 }
 
-                self.event_handler
-                    .window_restored_event(self.context.with_display(&mut self.display))
+                self.event_handler.window_restored_event()
             }
             Message::Destroy => {
                 self.quit = true;
+                self.event_handler.quit_requested_event()
             }
+            Message::Request(req) => self.process_request(req),
         }
     }
 
     fn frame(&mut self) {
-        self.event_handler
-            .update(self.context.with_display(&mut self.display));
+        self.event_handler.update();
 
         if self.surface.is_null() == false {
-            self.event_handler
-                .draw(self.context.with_display(&mut self.display));
+            self.update_requested = false;
+            self.event_handler.draw();
 
             unsafe {
-                (self.libegl.eglSwapBuffers.unwrap())(self.egl_display, self.surface);
+                (self.libegl.eglSwapBuffers)(self.egl_display, self.surface);
             }
+        }
+    }
+
+    fn process_request(&mut self, request: crate::native::Request) {
+        use crate::native::Request::*;
+
+        match request {
+            ScheduleUpdate => {
+                self.update_requested = true;
+            }
+            SetFullscreen(fullscreen) => {
+                unsafe {
+                    let env = attach_jni_env();
+                    set_full_screen(env, fullscreen);
+                }
+                self.fullscreen = fullscreen;
+            }
+            ShowKeyboard(show) => unsafe {
+                let env = attach_jni_env();
+                ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
+            },
+            UpdateTextInputState {
+                text,
+                selection_start,
+                selection_end,
+                is_password,
+                is_multiline,
+                element_id,
+                max_length,
+            } => unsafe {
+                let env = attach_jni_env();
+                let c_text = std::ffi::CString::new(text).unwrap_or_default();
+                let text_jstring = (**env).NewStringUTF.unwrap()(env, c_text.as_ptr());
+                ndk_utils::call_void_method!(
+                    env,
+                    ACTIVITY,
+                    "updateTextInputState",
+                    "(Ljava/lang/String;IIZZJI)V",
+                    text_jstring,
+                    selection_start as i32,
+                    selection_end as i32,
+                    is_password as i32,
+                    is_multiline as i32,
+                    element_id as i64,
+                    max_length as i32
+                );
+                (**env).DeleteLocalRef.unwrap()(env, text_jstring);
+            },
+            SetImePosition { .. } => {
+                // IME position control not applicable on Android
+            }
+            SetImeEnabled(..) => {
+                // IME enable/disable not applicable on Android
+            }
+            _ => {}
         }
     }
 }
@@ -391,16 +377,61 @@ pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv {
     env
 }
 
+pub struct AndroidClipboard {}
+impl AndroidClipboard {
+    pub fn new() -> AndroidClipboard {
+        AndroidClipboard {}
+    }
+}
+impl crate::native::Clipboard for AndroidClipboard {
+    fn get(&mut self) -> Option<String> {
+        unsafe {
+            let env = attach_jni_env();
+
+            let text = ndk_utils::call_object_method!(
+                env,
+                ACTIVITY,
+                "getClipboardText",
+                "()Ljava/lang/String;"
+            );
+            if text.is_null() {
+                return None;
+            }
+
+            let text = ndk_utils::get_utf_str!(env, text);
+            Some(text)
+        }
+    }
+
+    fn set(&mut self, data: &str) {
+        let data = std::ffi::CString::new(data).unwrap();
+        unsafe {
+            let env = attach_jni_env();
+
+            let new_string_utf = (**env).NewStringUTF.unwrap();
+            let jtext = new_string_utf(env, data.as_ptr());
+
+            ndk_utils::call_void_method!(
+                env,
+                ACTIVITY,
+                "setClipboardText",
+                "(Ljava/lang/String;)V",
+                jtext
+            );
+        }
+    }
+}
+
 pub unsafe fn run<F>(conf: crate::conf::Conf, f: F)
 where
-    F: 'static + FnOnce(&mut crate::Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
-    {
+    if conf.platform.android_panic_hook {
         use std::ffi::CString;
         use std::panic;
 
         panic::set_hook(Box::new(|info| {
-            let msg = CString::new(format!("{:?}", info)).unwrap_or_else(|_| {
+            let msg = CString::new(format!("{info}")).unwrap_or_else(|_| {
                 CString::new(format!("MALFORMED ERROR MESSAGE {:?}", info.location())).unwrap()
             });
             console_error(msg.as_ptr());
@@ -421,7 +452,8 @@ where
 
     let (tx, rx) = mpsc::channel();
 
-    MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx));
+    let tx2 = tx.clone();
+    MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx2));
 
     thread::spawn(move || {
         let mut libegl = LibEgl::try_load().expect("Cant load LibEGL");
@@ -430,14 +462,18 @@ where
         //
         // sometimes before launching an app android will show a permission dialog
         // it is important to create GL context only after a first SurfaceChanged
-        let (window, screen_width, screen_height) = 'a: loop {
+        let window = 'a: loop {
             match rx.try_recv() {
-                Ok(Message::SurfaceChanged {
-                    window,
-                    width,
-                    height,
-                }) => {
-                    break 'a (window, width as f32, height as f32);
+                Ok(Message::SurfaceCreated { window }) => {
+                    break 'a window;
+                }
+                _ => {}
+            }
+        };
+        let (screen_width, screen_height) = 'a: loop {
+            match rx.try_recv() {
+                Ok(Message::SurfaceChanged { width, height }) => {
+                    break 'a (width as f32, height as f32);
                 }
                 _ => {}
             }
@@ -447,6 +483,7 @@ where
             &mut libegl,
             std::ptr::null_mut(), /* EGL_DEFAULT_DISPLAY */
             conf.platform.framebuffer_alpha,
+            conf.sample_count,
         )
         .expect("Cant create EGL context");
 
@@ -455,62 +492,103 @@ where
 
         crate::native::gl::load_gl_funcs(|proc| {
             let name = std::ffi::CString::new(proc).unwrap();
-            libegl.eglGetProcAddress.expect("non-null function pointer")(name.as_ptr() as _)
+            (libegl.eglGetProcAddress)(name.as_ptr() as _)
         });
 
-        let surface = (libegl.eglCreateWindowSurface.unwrap())(
+        let surface = (libegl.eglCreateWindowSurface)(
             egl_display,
             egl_config,
             window as _,
             std::ptr::null_mut(),
         );
 
-        if (libegl.eglMakeCurrent.unwrap())(egl_display, surface, surface, egl_context) == 0 {
+        if (libegl.eglMakeCurrent)(egl_display, surface, surface, egl_context) == 0 {
             panic!();
         }
 
-        let mut context = GraphicsContext::new(gl::is_gl2());
+        let clipboard = Box::new(AndroidClipboard::new());
+        let tx_fn = Box::new(move |req| tx.send(Message::Request(req)).unwrap());
+        crate::set_or_replace_display(NativeDisplayData {
+            high_dpi: conf.high_dpi,
+            blocking_event_loop: conf.platform.blocking_event_loop,
+            ..NativeDisplayData::new(screen_width as _, screen_height as _, tx_fn, clipboard)
+        });
 
-        let mut display = AndroidDisplay {
-            screen_width,
-            screen_height,
-            fullscreen: conf.fullscreen,
-        };
-        let event_handler = f.0(context.with_display(&mut display));
+        let event_handler = f.0();
         let mut s = MainThreadState {
             libegl,
             egl_display,
             egl_config,
             egl_context,
             surface,
-            context,
-            display,
             window,
             event_handler,
             quit: false,
+            fullscreen: conf.fullscreen,
+            update_requested: true,
+            keymods: KeyMods {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                logo: false,
+            },
         };
 
+        let rx_timeout = conf
+            .platform
+            .sleep_interval_ms
+            .map(|sleep| Duration::from_millis(sleep as u64));
+
         while !s.quit {
-            // process all the messages from the main thread
-            while let Ok(msg) = rx.try_recv() {
-                s.process_message(msg);
+            let block_on_wait = conf.platform.blocking_event_loop && !s.update_requested;
+
+            if block_on_wait {
+                // We don't need to loop here because the loop above consumes all
+                // available messages. Instead we are going to block until receiving here.
+
+                match rx_recv(&rx, rx_timeout) {
+                    Ok(msg) => s.process_message(msg),
+                    // Timeout so time to do periodic update()
+                    Err(mpsc::RecvTimeoutError::Timeout) => s.update_requested = true,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => panic!(),
+                }
+            } else {
+                // process all the messages from the main thread
+                while let Ok(msg) = rx.try_recv() {
+                    s.process_message(msg);
+                }
             }
 
-            s.frame();
+            if !conf.platform.blocking_event_loop || s.update_requested {
+                s.frame();
+            }
 
             thread::yield_now();
         }
 
-        (s.libegl.eglMakeCurrent.unwrap())(
+        (s.libegl.eglMakeCurrent)(
             s.egl_display,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        (s.libegl.eglDestroySurface.unwrap())(s.egl_display, s.surface);
-        (s.libegl.eglDestroyContext.unwrap())(s.egl_display, s.egl_context);
-        (s.libegl.eglTerminate.unwrap())(s.egl_display);
+        (s.libegl.eglDestroySurface)(s.egl_display, s.surface);
+        (s.libegl.eglDestroyContext)(s.egl_display, s.egl_context);
+        (s.libegl.eglTerminate)(s.egl_display);
     });
+}
+
+/// Adds a call to Receiver as if there was a `.recv_timeout_opt(timeout)`
+/// where the `timeout` arg is optional.
+fn rx_recv<T>(
+    rx: &mpsc::Receiver<T>,
+    timeout: Option<Duration>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    match timeout {
+        Some(timeout) => rx.recv_timeout(timeout),
+        // No timeout specified so just do a normal blocking recv()
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
 }
 
 #[no_mangle]
@@ -606,14 +684,11 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceDestroyed(
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceChanged(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
-    surface: ndk_sys::jobject,
+    _: ndk_sys::jobject,
     width: ndk_sys::jint,
     height: ndk_sys::jint,
 ) {
-    let window = unsafe { create_native_window(surface) };
-
     send_message(Message::SurfaceChanged {
-        window,
         width: width as _,
         height: height as _,
     });
@@ -630,9 +705,9 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnTouch(
     time: ndk_sys::jlong,
 ) {
     let phase = match action {
-        0 => TouchPhase::Moved,
-        1 => TouchPhase::Ended,
-        2 => TouchPhase::Started,
+        0 => TouchPhase::Started,
+        1 => TouchPhase::Moved,
+        2 => TouchPhase::Ended,
         3 => TouchPhase::Cancelled,
         x => panic!("Unsupported touch phase: {}", x),
     };
@@ -679,6 +754,81 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnCharacter(
     });
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImePreedit(
+    env: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jobject,
+    text: ndk_sys::jstring,
+) {
+    let s = jstring_to_string(env, text).unwrap_or_default();
+    send_message(Message::ImePreedit(s));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeCommit(
+    env: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jobject,
+    text: ndk_sys::jstring,
+) {
+    let s = if text.is_null() {
+        None
+    } else {
+        jstring_to_string(env, text)
+    };
+    send_message(Message::ImeCommit(s));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeStateChanged(
+    env: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jclass,
+    text: ndk_sys::jstring,
+    selection_start: ndk_sys::jint,
+    selection_end: ndk_sys::jint,
+    composing_start: ndk_sys::jint,
+    composing_end: ndk_sys::jint,
+    element_id: ndk_sys::jlong,
+) {
+    let s = jstring_to_string(env, text).unwrap_or_default();
+    let sel_start = if selection_start >= 0 { selection_start as usize } else { 0 };
+    let sel_end = if selection_end >= 0 { selection_end as usize } else { 0 };
+    send_message(Message::ImeStateChanged {
+        text: s,
+        selection_start: sel_start,
+        selection_end: sel_end,
+        composing_start: if composing_start >= 0 { Some(composing_start as usize) } else { None },
+        composing_end: if composing_end >= 0 { Some(composing_end as usize) } else { None },
+        element_id: element_id as u64,
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_quad_1native_QuadNative_surfaceOnImeAction(
+    _: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jclass,
+    action_code: ndk_sys::jint,
+) {
+    send_message(Message::ImeAction(action_code as i32));
+}
+
+unsafe fn jstring_to_string(env: *mut ndk_sys::JNIEnv, jstr: ndk_sys::jstring) -> Option<String> {
+    if jstr.is_null() {
+        return None;
+    }
+    let get_string_utf_chars = (**env).GetStringUTFChars.unwrap();
+    let release_string_utf_chars = (**env).ReleaseStringUTFChars.unwrap();
+    let chars = get_string_utf_chars(env, jstr, std::ptr::null_mut());
+    if chars.is_null() {
+        return None;
+    }
+    let s = std::ffi::CStr::from_ptr(chars)
+        .to_str()
+        .ok()
+        .map(|s| s.to_string());
+    release_string_utf_chars(env, jstr, chars);
+    s
+}
+
 unsafe fn set_full_screen(env: *mut ndk_sys::JNIEnv, fullscreen: bool) {
     ndk_utils::call_void_method!(env, ACTIVITY, "setFullScreen", "(Z)V", fullscreen as i32);
 }
@@ -686,8 +836,8 @@ unsafe fn set_full_screen(env: *mut ndk_sys::JNIEnv, fullscreen: bool) {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct android_asset {
-    pub content: *mut ::std::os::raw::c_char,
-    pub content_length: ::std::os::raw::c_int,
+    pub content: *mut ::core::ffi::c_char,
+    pub content_length: ::core::ffi::c_int,
 }
 
 // According to documentation, AAssetManager_fromJava is as available as an
@@ -700,7 +850,7 @@ extern "C" {
     ) -> *mut ndk_sys::AAssetManager;
 }
 
-pub(crate) unsafe fn load_asset(filepath: *const ::std::os::raw::c_char, out: *mut android_asset) {
+pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut android_asset) {
     let env = attach_jni_env();
 
     let get_method_id = (**env).GetMethodID.unwrap();

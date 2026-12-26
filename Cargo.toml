@@ -1,15 +1,17 @@
 [package]
 name = "miniquad"
-version = "0.3.15"
+version = "0.4.10"
 authors = ["not-fl3 <not.fl3@gmail.com>"]
 edition = "2018"
-license = "MIT/Apache-2.0"
+rust-version = "1.70"
+license = "MIT OR Apache-2.0"
 homepage = "https://github.com/not-fl3/miniquad"
 repository = "https://github.com/not-fl3/miniquad"
 description = """
 Cross-platform window context and rendering library.
 """
 readme = "README.md"
+exclude = ["examples/"]
 keywords = ["graphics", "3D", "opengl", "gamedev", "windowing"]
 categories = ["rendering::graphics-api"]
 
@@ -33,25 +35,22 @@ winapi = { version = "0.3", features = [
     "windowsx",
     "winbase",
     "hidusage",
-    "profileapi"
+    "shellapi",
+    "imm",
+    "minwindef",
+    "ntdef"
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21.1"
 libc = "0.2"
-ndk-context = "0.1"
 ndk-sys = "0.2"
+# Add for initializeContext
+ndk-context = "0.1.1"
+jni = "0.21.1"
 rustls-platform-verifier = "0.6.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-objc = "0.2"
-
-[dev-dependencies]
-glam = { version = "0.14", features = ["scalar-math"] }
-quad-rand = "0.1"
-
-[dependencies]
-jni = "0.21.1"
+objc = { package = "objc-rs", version = "0.2" }
 
 [target.'cfg(target_env = "ohos")'.dependencies]
 ohos-xcomponent-binding = "0.3"
@@ -68,7 +67,7 @@ xcomponent-sys = { version = "0.3.4", features = ["api-14", "keyboard-types"] }
 keyboard-types = "0.8.3"
 ohos-xcomponent-sys = { version = "0.1.0" }
 ohos_enum_macro = { version = "0.0.2" }
-ohos-ime-binding = { version = "0.1.0" }
+ohos-ime-binding = { version = "0.2.0" }
 ohos-input-sys = { version = "0.3.2", features = ["api-17"] }
 ohos-sys-opaque-types = { version = "0.1.7" }
 ohos-native-window-sys = { version = "0.0.1" }
@@ -80,3 +79,19 @@ hms-opengtx-binding = { git = "https://github.com/ohos-rs/ohos-native-bindings" 
 
 [target.'cfg(target_env = "ohos")'.build-dependencies]
 napi-build-ohos = { version = "1.1.3" }
+
+[dev-dependencies]
+glam = { version = "0.24", features = ["scalar-math"] }
+quad-rand = "0.1"
+fontdue = "0.8"
+
+[profile.release]
+lto = true
+panic = 'abort'
+opt-level = "s"
+overflow-checks = false
+debug-assertions = false
+incremental = false
+rpath = false
+codegen-units = 1
+strip = true

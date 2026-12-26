@@ -12,16 +12,12 @@ Miniquad aims to provide a graphics abstraction that works the same way on any p
 
 ## Supported Platforms
 
-* Windows, OpenGL 3;
-* Linux, OpenGL 3, GLES 2, GLES 3;
-* macOS, OpenGL 3;
-* iOS, GLES 2, GLES 3;
+* Windows, OpenGL 3, OpenGL 2.2;
+* Linux, OpenGL 2.2, OpenGL 3, GLES 2, GLES 3;
+* macOS, OpenGL 3, Metal;
+* iOS, GLES 2, GLES 3, Metal;
 * WASM, WebGL 1 - tested on iOS Safari, Firefox, Chrome;
 * Android, GLES 2, GLES 3.
-
-## Not Supported, but Desirable Platforms
-
-* Metal. For both macOS and iOS metal rendering backend next to opengl one is highly desirable. But I just dont have any macOS capable hardware to start working on it :/
 
 ## Examples
 
@@ -100,7 +96,7 @@ And then use the following .html to load .wasm:
 
 One of the ways to server static .wasm and .html:
 
-```
+```no-run
 cargo install basic-http-server
 basic-http-server .
 ```
@@ -110,7 +106,7 @@ basic-http-server .
 Recommended way to build for android is using Docker.<br/>
 miniquad uses slightly modifed version of `cargo-apk`
 
-```
+```no-run
 docker run --rm -v $(pwd)":/root/src" -w /root/src notfl3/cargo-apk cargo quad-apk build --example quad
 ```
 
@@ -123,7 +119,7 @@ No code modifications for Android required, everything should just works.
 
 To run on the simulator:
 
-```
+```no-run
 mkdir MyGame.app
 cargo build --target x86_64-apple-ios --release
 cp target/release/mygame MyGame.app
@@ -186,8 +182,4 @@ cargo run --example quad --target x86_64-pc-windows-gnu
 
 Miniquad is supported by:
 
-<p>
-  <a href="https://embark-studios.com">
-    <img src="https://www.embark.dev/img/logo_black.png" width="201px">
-  </a>
-</p>
+[SourceGear](https://www.sourcegear.com/)

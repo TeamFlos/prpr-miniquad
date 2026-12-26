@@ -1,352 +1,584 @@
-//!
-//! Spiritual successor of an X11 part of https://github.com/floooh/sokol/blob/master/sokol_app.h
+// Spiritual successor of an X11 part of https://github.com/floooh/sokol/blob/master/sokol_app.h
 
 mod clipboard;
+mod drag_n_drop;
 mod glx;
 mod keycodes;
 pub mod libx11;
+mod libx11_ex;
 mod x_cursor;
 mod xi_input;
 
 use crate::{
     event::EventHandler,
-    gl,
-    graphics::GraphicsContext,
-    native::{egl, NativeDisplayData},
-    Context, CursorIcon,
+    native::{egl, gl, module, NativeDisplayData, Request},
+    CursorIcon, MouseButton,
 };
 
 use libx11::*;
 
 use std::collections::HashMap;
 
-pub struct Dummy;
-
-struct X11Extensions {
-    utf8_string: Atom,
-    wm_protocols: Atom,
-    wm_delete_window: Atom,
-    _wm_state: Atom,
-    net_wm_name: Atom,
-    net_wm_icon_name: Atom,
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum X11Error {
+    LibraryNotFound(module::Error),
+    GLXError(String),
 }
-
-impl X11Extensions {
-    pub unsafe fn new(libx11: &mut LibX11, display: *mut Display) -> X11Extensions {
-        X11Extensions {
-            utf8_string: (libx11.XInternAtom)(
-                display,
-                b"UTF8_STRING\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
-            wm_protocols: (libx11.XInternAtom)(
-                display,
-                b"WM_PROTOCOLS\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
-            wm_delete_window: (libx11.XInternAtom)(
-                display,
-                b"WM_DELETE_WINDOW\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
-            _wm_state: (libx11.XInternAtom)(
-                display,
-                b"WM_STATE\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
-            net_wm_name: (libx11.XInternAtom)(
-                display,
-                b"_NET_WM_NAME\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
-            net_wm_icon_name: (libx11.XInternAtom)(
-                display,
-                b"_NET_WM_ICON_NAME\x00" as *const u8 as *const libc::c_char,
-                false as _,
-            ),
+impl std::fmt::Display for X11Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LibraryNotFound(e) => write!(f, "Library not found error: {e}"),
+            Self::GLXError(msg) => write!(f, "GLX error:\n{msg}"),
         }
     }
 }
+impl From<module::Error> for X11Error {
+    fn from(error: module::Error) -> X11Error {
+        X11Error::LibraryNotFound(error)
+    }
+}
+impl std::error::Error for X11Error {}
 
 pub struct X11Display {
     libx11: LibX11,
+    libxkbcommon: LibXkbCommon,
     libxi: xi_input::LibXi,
-    screen: i32,
     display: *mut Display,
     root: Window,
     window: Window,
-    dpi_scale: f32,
-    extensions: X11Extensions,
-    xi_extension_opcode: Option<i32>,
     repeated_keycodes: [bool; 256],
-    empty_cursor: Option<libx11::Cursor>,
+    empty_cursor: libx11::Cursor,
     cursor_cache: HashMap<CursorIcon, libx11::Cursor>,
-    data: NativeDisplayData,
+    cursor_icon: CursorIcon,
+    cursor_visible: bool,
+    update_requested: bool,
+    drag_n_drop: drag_n_drop::X11DnD,
+    xim: libx11::XIM,
+    xic: libx11::XIC,
+    ime_pos: (i32, i32),
+    preedit_text: String,
+    preedit_cursor: usize,
+    pending_preedit_update: bool,
+    xim_callbacks: [libx11::XIMCallback; 4],
 }
 
-impl crate::native::NativeDisplay for X11Display {
-    fn screen_size(&self) -> (f32, f32) {
-        (self.data.screen_width as _, self.data.screen_height as _)
+unsafe extern "C" fn preedit_start_callback(
+    _xic: libx11::XIC,
+    _client_data: *mut libc::c_void,
+    _call_data: *mut libc::c_void,
+) -> libc::c_int {
+    -1
+}
+
+unsafe extern "C" fn preedit_done_callback(
+    _xic: libx11::XIC,
+    client_data: *mut libc::c_void,
+    _call_data: *mut libc::c_void,
+) {
+    let display_ptr = client_data as *mut X11Display;
+    if !display_ptr.is_null() {
+        (*display_ptr).preedit_text.clear();
+        (*display_ptr).pending_preedit_update = true;
     }
-    fn dpi_scale(&self) -> f32 {
-        self.data.dpi_scale
+}
+
+unsafe extern "C" fn preedit_draw_callback(
+    _xic: libx11::XIC,
+    client_data: *mut libc::c_void,
+    call_data: *mut libc::c_void,
+) {
+    let display_ptr = client_data as *mut X11Display;
+    if display_ptr.is_null() || call_data.is_null() {
+        return;
     }
-    fn high_dpi(&self) -> bool {
-        self.data.high_dpi
-    }
-    fn order_quit(&mut self) {
-        self.data.quit_ordered = true;
-    }
-    fn request_quit(&mut self) {
-        self.data.quit_requested = true;
-    }
-    fn cancel_quit(&mut self) {
-        self.data.quit_requested = false;
-    }
-    fn set_cursor_grab(&mut self, grab: bool) {
-        unsafe {
-            self.set_cursor_grab(self.window, grab);
-        }
+    let draw_data = &*(call_data as *const libx11::XIMPreeditDrawCallbackStruct);
+    let display = &mut *display_ptr;
+
+    let chg_first = draw_data.chg_first as usize;
+    let chg_length = draw_data.chg_length as usize;
+
+    let mut chars: Vec<char> = display.preedit_text.chars().collect();
+    if chg_first <= chars.len() {
+        let drain_end = (chg_first + chg_length).min(chars.len());
+        chars.drain(chg_first..drain_end);
     }
 
-    fn show_mouse(&mut self, shown: bool) {
-        unsafe {
-            if shown {
-                self.set_cursor(self.window, Some(CursorIcon::Default));
+    if !draw_data.text.is_null() {
+        let text_struct = &*draw_data.text;
+        if text_struct.length > 0 && !text_struct.string.multi_byte.is_null() {
+            let new_str = if text_struct.encoding_is_wchar != 0 {
+                let wslice = std::slice::from_raw_parts(
+                    text_struct.string.wide_char,
+                    text_struct.length as usize,
+                );
+                wslice.iter().map(|&wc| char::from_u32(wc as u32).unwrap_or('?')).collect::<String>()
             } else {
-                self.set_cursor(self.window, None);
+                let bslice = std::slice::from_raw_parts(
+                    text_struct.string.multi_byte as *const u8,
+                    text_struct.length as usize,
+                );
+                std::str::from_utf8(bslice).unwrap_or("").to_string()
+            };
+
+            let insert_idx = chg_first.min(chars.len());
+            for (i, ch) in new_str.chars().enumerate() {
+                chars.insert(insert_idx + i, ch);
             }
         }
     }
 
-    fn set_mouse_cursor(&mut self, cursor_icon: CursorIcon) {
-        unsafe {
-            self.set_cursor(self.window, Some(cursor_icon));
-        }
-    }
+    display.preedit_text = chars.into_iter().collect();
+    display.preedit_cursor = draw_data.caret as usize;
+    display.pending_preedit_update = true;
+}
 
-    fn set_window_size(&mut self, _new_width: u32, _new_height: u32) {
-        println!("set_window_size not implemented on linux/x11")
-    }
-
-    fn set_fullscreen(&mut self, fullscreen: bool) {
-        unsafe {
-            self.set_fullscreen(self.window, fullscreen);
-        }
-    }
-
-    fn clipboard_get(&mut self) -> Option<String> {
-        use std::ffi::CString;
-
-        let bufname = CString::new("CLIPBOARD").unwrap();
-        let fmtname = CString::new("UTF8_STRING").unwrap();
-
-        unsafe { clipboard::get_clipboard(self, bufname.as_ptr(), fmtname.as_ptr()) }
-    }
-
-    fn clipboard_set(&mut self, data: &str) {
-        use std::ffi::CString;
-
-        let bufname = CString::new("CLIPBOARD").unwrap();
-
-        unsafe {
-            clipboard::claim_clipboard_ownership(self, bufname.as_ptr(), data.to_owned());
-        };
-    }
-
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
+unsafe extern "C" fn preedit_caret_callback(
+    _xic: libx11::XIC,
+    _client_data: *mut libc::c_void,
+    _call_data: *mut libc::c_void,
+) -> libc::c_int {
+    0
 }
 
 impl X11Display {
-    unsafe fn update_system_dpi(&mut self) {
-        let rms = (self.libx11.XResourceManagerString)(self.display);
-        if !rms.is_null() {
-            let db = (self.libx11.XrmGetStringDatabase)(rms);
-            if !db.is_null() {
-                let mut value = XrmValue {
-                    size: 0,
-                    addr: 0 as *mut libc::c_char,
-                };
-                let mut type_ = std::ptr::null_mut();
-                if (self.libx11.XrmGetResource)(
-                    db,
-                    b"Xft.dpi\x00".as_ptr() as _,
-                    b"Xft.Dpi\x00".as_ptr() as _,
-                    &mut type_,
-                    &mut value,
-                ) != 0
-                {
-                    if !type_.is_null() && libc::strcmp(type_, b"String\x00".as_ptr() as _) == 0 {
-                        self.dpi_scale = libc::atof(value.addr as *const _) as f32 / 96.0;
-                    }
-                }
-                (self.libx11.XrmDestroyDatabase)(db);
-            }
-        };
-    }
+    pub unsafe fn init_xim(&mut self, window: Window) {
+        libc::setlocale(libc::LC_ALL, b"\0".as_ptr() as _);
+        libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as _);
 
-    unsafe fn grab_error_handler(&mut self) {
-        pub unsafe extern "C" fn _sapp_x11_error_handler(
-            mut _display: *mut Display,
-            event: *mut XErrorEvent,
-        ) -> libc::c_int {
-            println!("Error: {}", (*event).error_code);
-            return 0 as libc::c_int;
+        let mod_res = (self.libx11.XSetLocaleModifiers)(b"\0".as_ptr() as _);
+        if mod_res.is_null() {
+            eprintln!("WARNING: XSetLocaleModifiers returned NULL! XIM may not work properly with current $XMODIFIERS.");
         }
 
-        (self.libx11.XSetErrorHandler)(Some(
-            _sapp_x11_error_handler
-                as unsafe extern "C" fn(_: *mut Display, _: *mut XErrorEvent) -> libc::c_int,
-        ));
-    }
-    unsafe fn release_error_handler(&mut self) {
-        (self.libx11.XSync)(self.display, false as _);
-        (self.libx11.XSetErrorHandler)(None);
-    }
-    unsafe fn create_window(
-        &mut self,
-        visual: *mut Visual,
-        depth: libc::c_int,
-        conf: &crate::conf::Conf,
-    ) -> Window {
-        let mut wa = XSetWindowAttributes {
-            background_pixmap: 0,
-            background_pixel: 0,
-            border_pixmap: 0,
-            border_pixel: 0,
-            bit_gravity: 0,
-            win_gravity: 0,
-            backing_store: 0,
-            backing_planes: 0,
-            backing_pixel: 0,
-            save_under: 0,
-            event_mask: 0,
-            do_not_propagate_mask: 0,
-            override_redirect: 0,
-            colormap: 0,
-            cursor: 0,
-        };
-        libc::memset(
-            &mut wa as *mut XSetWindowAttributes as *mut libc::c_void,
-            0 as libc::c_int,
-            ::std::mem::size_of::<XSetWindowAttributes>() as _,
+        self.xim = (self.libx11.XOpenIM)(
+            self.display,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         );
-        let wamask = (CWBorderPixel | CWColormap | CWEventMask) as u32;
-
-        if !visual.is_null() {
-            let colormap =
-                (self.libx11.XCreateColormap)(self.display, self.root, visual, AllocNone);
-            wa.colormap = colormap;
+        if self.xim.is_null() {
+            eprintln!("XOpenIM returned NULL! XIM initialization failed.");
+            return;
         }
-        wa.border_pixel = 0 as libc::c_int as libc::c_ulong;
-        wa.event_mask = StructureNotifyMask
-            | KeyPressMask
+
+        let mut styles_ptr: *mut libx11::XIMStyles = std::ptr::null_mut();
+        let res_im = (self.libx11.XGetIMValues)(
+            self.xim,
+            libx11::XNQueryInputStyle.as_ptr() as *const core::ffi::c_char,
+            &mut styles_ptr as *mut *mut libx11::XIMStyles,
+            std::ptr::null::<core::ffi::c_void>(),
+        );
+        if res_im.is_null() && !styles_ptr.is_null() {
+            (self.libx11.XFree)(styles_ptr as *mut libc::c_void);
+        }
+
+        self.xim_callbacks = [
+            libx11::XIMCallback {
+                client_data: self as *mut _ as *mut libc::c_void,
+                callback: Some(std::mem::transmute(preedit_start_callback as *const ())),
+            },
+            libx11::XIMCallback {
+                client_data: self as *mut _ as *mut libc::c_void,
+                callback: Some(std::mem::transmute(preedit_done_callback as *const ())),
+            },
+            libx11::XIMCallback {
+                client_data: self as *mut _ as *mut libc::c_void,
+                callback: Some(std::mem::transmute(preedit_draw_callback as *const ())),
+            },
+            libx11::XIMCallback {
+                client_data: self as *mut _ as *mut libc::c_void,
+                callback: Some(std::mem::transmute(preedit_caret_callback as *const ())),
+            },
+        ];
+
+        let pt = libx11::XPoint {
+            x: self.ime_pos.0 as libc::c_short,
+            y: self.ime_pos.1 as libc::c_short,
+        };
+
+        let preedit_attr = (self.libx11.XVaCreateNestedList)(
+            0,
+            libx11::XNSpotLocation.as_ptr() as *const core::ffi::c_char,
+            &pt as *const libx11::XPoint,
+            libx11::XNPreeditStartCallback.as_ptr() as *const core::ffi::c_char,
+            &self.xim_callbacks[0] as *const libx11::XIMCallback,
+            libx11::XNPreeditDoneCallback.as_ptr() as *const core::ffi::c_char,
+            &self.xim_callbacks[1] as *const libx11::XIMCallback,
+            libx11::XNPreeditDrawCallback.as_ptr() as *const core::ffi::c_char,
+            &self.xim_callbacks[2] as *const libx11::XIMCallback,
+            libx11::XNPreeditCaretCallback.as_ptr() as *const core::ffi::c_char,
+            &self.xim_callbacks[3] as *const libx11::XIMCallback,
+            std::ptr::null::<core::ffi::c_void>(),
+        );
+
+        if !preedit_attr.is_null() {
+            // Try On-the-Spot mode (XIMPreeditCallbacks) first
+            self.xic = (self.libx11.XCreateIC)(
+                self.xim,
+                libx11::XNInputStyle.as_ptr() as *const core::ffi::c_char,
+                libx11::XIMPreeditCallbacks | libx11::XIMStatusNothing,
+                libx11::XNClientWindow.as_ptr() as *const core::ffi::c_char,
+                window,
+                libx11::XNFocusWindow.as_ptr() as *const core::ffi::c_char,
+                window,
+                libx11::XNPreeditAttributes.as_ptr() as *const core::ffi::c_char,
+                preedit_attr,
+                std::ptr::null::<core::ffi::c_void>(),
+            );
+            (self.libx11.XFree)(preedit_attr);
+        }
+
+        if self.xic.is_null() {
+            let preedit_pos_attr = (self.libx11.XVaCreateNestedList)(
+                0,
+                libx11::XNSpotLocation.as_ptr() as *const core::ffi::c_char,
+                &pt as *const libx11::XPoint,
+                std::ptr::null::<core::ffi::c_void>(),
+            );
+            if !preedit_pos_attr.is_null() {
+                self.xic = (self.libx11.XCreateIC)(
+                    self.xim,
+                    libx11::XNInputStyle.as_ptr() as *const core::ffi::c_char,
+                    libx11::XIMPreeditPosition | libx11::XIMStatusNothing,
+                    libx11::XNClientWindow.as_ptr() as *const core::ffi::c_char,
+                    window,
+                    libx11::XNFocusWindow.as_ptr() as *const core::ffi::c_char,
+                    window,
+                    libx11::XNPreeditAttributes.as_ptr() as *const core::ffi::c_char,
+                    preedit_pos_attr,
+                    std::ptr::null::<core::ffi::c_void>(),
+                );
+                (self.libx11.XFree)(preedit_pos_attr);
+            }
+        }
+
+        if self.xic.is_null() {
+            self.xic = (self.libx11.XCreateIC)(
+                self.xim,
+                libx11::XNInputStyle.as_ptr() as *const core::ffi::c_char,
+                libx11::XIMPreeditNothing | libx11::XIMStatusNothing,
+                libx11::XNClientWindow.as_ptr() as *const core::ffi::c_char,
+                window,
+                libx11::XNFocusWindow.as_ptr() as *const core::ffi::c_char,
+                window,
+                std::ptr::null::<core::ffi::c_void>(),
+            );
+        }
+
+        if self.xic.is_null() {
+            eprintln!("WARNING: XCreateIC returned NULL! (unsupported style or invalid arguments)");
+            return;
+        }
+
+        (self.libx11.XSetICFocus)(self.xic);
+
+        let mut fe_mask: libc::c_long = 0;
+        let res = (self.libx11.XGetICValues)(
+            self.xic,
+            libx11::XNFilterEvents.as_ptr() as *const core::ffi::c_char,
+            &mut fe_mask as *mut libc::c_long,
+            std::ptr::null::<core::ffi::c_void>(),
+        );
+        if !res.is_null() {
+            let err = std::ffi::CStr::from_ptr(res).to_string_lossy();
+            eprintln!("WARNING: XGetICValues(XNFilterEvents) failed, returned attribute: {}", err);
+        }
+
+        let base_mask: libc::c_long = KeyPressMask
             | KeyReleaseMask
-            | PointerMotionMask
             | ButtonPressMask
             | ButtonReleaseMask
-            | ExposureMask
+            | PointerMotionMask
+            | StructureNotifyMask
             | FocusChangeMask
+            | ExposureMask
             | VisibilityChangeMask
             | EnterWindowMask
             | LeaveWindowMask
             | PropertyChangeMask;
-        self.grab_error_handler();
+        let combined_mask = base_mask | fe_mask;
+        (self.libx11.XSelectInput)(self.display, window, combined_mask);
+    }
 
-        let window = (self.libx11.XCreateWindow)(
-            self.display,
-            self.root,
-            0 as libc::c_int,
-            0 as libc::c_int,
-            conf.window_width as _,
-            conf.window_height as _,
-            0 as libc::c_int as libc::c_uint,
-            depth,
-            InputOutput as libc::c_uint,
-            visual,
-            wamask as libc::c_ulong,
-            &mut wa,
-        );
-        self.release_error_handler();
-        assert!(window != 0, "X11: Failed to create window");
-
-        self.xi_extension_opcode = self
-            .libxi
-            .query_xi_extension(&mut self.libx11, self.display);
-
-        let empty_cursor = x_cursor::create_empty_cursor(self.display, self.root, &mut self.libx11);
-        self.empty_cursor = Some(empty_cursor);
-
-        let mut protocols: [Atom; 1] = [self.extensions.wm_delete_window];
-        (self.libx11.XSetWMProtocols)(
-            self.display,
-            window,
-            protocols.as_mut_ptr(),
-            1 as libc::c_int,
-        );
-        let mut hints = (self.libx11.XAllocSizeHints)();
-        (*hints).flags |= PWinGravity;
-        if conf.window_resizable == false {
-            (*hints).flags |= PMinSize | PMaxSize;
-            (*hints).min_width = conf.window_width;
-            (*hints).min_height = conf.window_height;
-            (*hints).max_width = conf.window_width;
-            (*hints).max_height = conf.window_height;
+    unsafe fn process_event(&mut self, event: &mut XEvent, event_handler: &mut dyn EventHandler) {
+        if !self.xic.is_null() {
+            let win = if event.xany.window != 0 {
+                event.xany.window
+            } else {
+                self.window
+            };
+            let filtered = (self.libx11.XFilterEvent)(event as *mut _, win);
+            if self.pending_preedit_update {
+                self.pending_preedit_update = false;
+                let ime_active = crate::native_display()
+                    .try_lock()
+                    .map(|d| d.ime_enabled)
+                    .unwrap_or(false);
+                if ime_active {
+                    event_handler.on_ime_preedit(&self.preedit_text, self.preedit_cursor);
+                }
+            }
+            if filtered != 0 {
+                return;
+            }
+        } else if self.pending_preedit_update {
+            self.pending_preedit_update = false;
+            let ime_active = crate::native_display()
+                .try_lock()
+                .map(|d| d.ime_enabled)
+                .unwrap_or(false);
+            if ime_active {
+                event_handler.on_ime_preedit(&self.preedit_text, self.preedit_cursor);
+            }
         }
-        (*hints).win_gravity = StaticGravity;
-        (self.libx11.XSetWMNormalHints)(self.display, window, hints);
-        (self.libx11.XFree)(hints as *mut libc::c_void);
+        match event.type_0 {
+            2 => {
+                let keycode = event.xkey.keycode as libc::c_int;
+                let key = keycodes::translate_key(&mut self.libx11, self.display, keycode);
+                let repeat = self.repeated_keycodes[(keycode & 0xff) as usize];
+                self.repeated_keycodes[(keycode & 0xff) as usize] = true;
+                let mods = keycodes::translate_mod(event.xkey.state as libc::c_int);
+                event_handler.key_down_event(key, mods, repeat);
 
-        self.update_window_title(window, &conf.window_title);
+                if !self.xic.is_null() {
+                    let mut buf = [0u8; 64];
+                    let mut keysym: KeySym = 0;
+                    let mut status: libc::c_int = 0;
+                    let n = (self.libx11.Xutf8LookupString)(
+                        self.xic,
+                        &mut event.xkey,
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len() as libc::c_int,
+                        &mut keysym,
+                        &mut status,
+                    );
+                    if status == libx11::XLookupChars || status == libx11::XLookupBoth {
+                        if let Ok(s) = std::str::from_utf8(&buf[..n as usize]) {
+                            self.preedit_text.clear();
+                            let ime_active = crate::native_display()
+                                .try_lock()
+                                .map(|d| d.ime_enabled)
+                                .unwrap_or(false);
+                            if ime_active {
+                                event_handler.on_ime_preedit("", 0);
+                                if s.chars().count() > 1 {
+                                    event_handler.on_ime_commit(Some(s));
+                                } else {
+                                    for chr in s.chars() {
+                                        event_handler.char_event(chr, mods, repeat);
+                                    }
+                                }
+                            } else {
+                                for chr in s.chars() {
+                                    event_handler.char_event(chr, mods, repeat);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut keysym: KeySym = 0;
+                    (self.libx11.XLookupString)(
+                        &mut event.xkey,
+                        std::ptr::null_mut(),
+                        0 as libc::c_int,
+                        &mut keysym,
+                        std::ptr::null_mut(),
+                    );
+                    let chr = keycodes::keysym_to_unicode(&mut self.libxkbcommon, keysym);
+                    if chr > 0 {
+                        if let Some(chr) = char::from_u32(chr as u32) {
+                            event_handler.char_event(chr, mods, repeat);
+                        }
+                    }
+                }
+            }
+            3 => {
+                let keycode = event.xkey.keycode;
+                let key = keycodes::translate_key(&mut self.libx11, self.display, keycode as _);
+                self.repeated_keycodes[(keycode & 0xff) as usize] = false;
+                let mods = keycodes::translate_mod(event.xkey.state as libc::c_int);
+                event_handler.key_up_event(key, mods);
+            }
+            4 => {
+                let btn = keycodes::translate_mouse_button(event.xbutton.button as _);
+                let x = event.xmotion.x as libc::c_float;
+                let y = event.xmotion.y as libc::c_float;
 
-        window
+                if btn != crate::event::MouseButton::Unknown {
+                    event_handler.mouse_button_down_event(btn, x, y);
+                } else {
+                    match event.xbutton.button {
+                        4 => {
+                            event_handler.mouse_wheel_event(0.0, 1.0);
+                        }
+                        5 => {
+                            event_handler.mouse_wheel_event(0.0, -1.0);
+                        }
+                        6 => {
+                            event_handler.mouse_wheel_event(1.0, 0.0);
+                        }
+                        7 => {
+                            event_handler.mouse_wheel_event(-1.0, 0.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            5 => {
+                let btn = keycodes::translate_mouse_button(event.xbutton.button as _);
+                let x = event.xmotion.x as libc::c_float;
+                let y = event.xmotion.y as libc::c_float;
+
+                if btn != crate::event::MouseButton::Unknown {
+                    event_handler.mouse_button_up_event(btn, x, y);
+                }
+            }
+            6 => {
+                let x = event.xmotion.x as libc::c_float;
+                let y = event.xmotion.y as libc::c_float;
+                event_handler.mouse_motion_event(x, y);
+            }
+            7 => {
+                let x = event.xcrossing.x as libc::c_float;
+                let y = event.xcrossing.y as libc::c_float;
+                let state = event.xcrossing.state as libc::c_long;
+
+                let btn = match () {
+                    _ if (state & Button1MotionMask) != 0 => MouseButton::Left,
+                    _ if (state & Button2MotionMask) != 0 => MouseButton::Middle,
+                    _ if (state & Button3MotionMask) != 0 => MouseButton::Right,
+                    _ => MouseButton::Unknown,
+                };
+                event_handler.mouse_enter_event( btn , x, y);
+
+            }
+            8 => {
+                event_handler.mouse_leave_event();
+            }
+            9 => {
+                if !self.xic.is_null() {
+                    (self.libx11.XSetICFocus)(self.xic);
+                }
+                event_handler.window_restored_event();
+            }
+            10 => {
+                if !self.xic.is_null() {
+                    (self.libx11.XUnsetICFocus)(self.xic);
+                }
+                event_handler.window_minimized_event();
+            }
+            22 => {
+                let mut d = crate::native_display().try_lock().unwrap();
+                let left = event.xconfigure.x;
+                let top = event.xconfigure.y;
+                d.screen_position = (left as _, top as _);
+                if event.xconfigure.width != d.screen_width
+                    || event.xconfigure.height != d.screen_height
+                {
+                    let width = event.xconfigure.width;
+                    let height = event.xconfigure.height;
+                    d.screen_width = width;
+                    d.screen_height = height;
+                    drop(d);
+                    event_handler.resize_event(width as _, height as _);
+                }
+            }
+            // ClientMessage
+            33 => match event.xclient.message_type {
+                t if t == self.libx11.extensions.wm_protocols => {
+                    let mut d = crate::native_display().try_lock().unwrap();
+                    let protocol = event.xclient.data.l[0 as libc::c_int as usize] as Atom;
+                    if protocol == self.libx11.extensions.wm_delete_window {
+                        d.quit_requested = true;
+                    }
+                }
+                t if t == self.libx11.extensions.xdnd_enter => {
+                    self.drag_n_drop.on_enter(
+                        &mut self.libx11,
+                        self.display,
+                        self.window,
+                        event.xclient.data,
+                    );
+                }
+                t if t == self.libx11.extensions.xdnd_position => {
+                    self.drag_n_drop.on_position(
+                        &mut self.libx11,
+                        self.display,
+                        self.window,
+                        event.xclient.data,
+                    );
+                }
+                t if t == self.libx11.extensions.xdnd_drop => {
+                    self.drag_n_drop.on_drop(
+                        &mut self.libx11,
+                        self.display,
+                        self.window,
+                        event.xclient.data,
+                    );
+                }
+
+                _ => (),
+            },
+            // SelectionNotify
+            31 => match event.xselection.property {
+                p if p == self.libx11.extensions.xdnd_selection => {
+                    let bytes = clipboard::get_property_bytes(
+                        &mut self.libx11,
+                        self.display,
+                        self.window,
+                        p,
+                    );
+                    if let Ok(filenames) = std::str::from_utf8(&bytes) {
+                        let mut d = crate::native_display().try_lock().unwrap();
+                        d.dropped_files = Default::default();
+                        for filename in filenames.lines() {
+                            let path = std::path::PathBuf::from(filename);
+                            if let Ok(bytes) = std::fs::read(&path) {
+                                d.dropped_files.paths.push(path);
+                                d.dropped_files.bytes.push(bytes);
+                            }
+                        }
+                        // drop d since files_dropped_event is likely to need access to it
+                        drop(d);
+                        event_handler.files_dropped_event();
+                    }
+                }
+                _ => (),
+            },
+            // SelectionRequest
+            30 => {
+                // // some other app is waiting for clibpoard content
+                // // need to make appropriate XSelectionEvent - response for this request
+                // // only UTF8_STRING request is actually supported
+                clipboard::respond_to_clipboard_request(&mut self.libx11, self.display, event);
+            }
+            // SelectionClear
+            29 => {}
+            17 => {}
+
+            // GenericEvent
+            35 if Some(event.xcookie.extension) == self.libxi.xi_extension_opcode => {
+                if event.xcookie.evtype == xi_input::XI_RawMotion {
+                    let (dx, dy) = self.libxi.read_cookie(&mut event.xcookie, self.display);
+                    event_handler.raw_mouse_motion(dx as f32, dy as f32);
+                }
+            }
+            _ => {}
+        };
+
+        let d = crate::native_display().try_lock().unwrap();
+        if d.quit_requested && !d.quit_ordered {
+            drop(d);
+            event_handler.quit_requested_event();
+            let mut d = crate::native_display().try_lock().unwrap();
+            if d.quit_requested {
+                d.quit_ordered = true
+            }
+        }
     }
 
-    unsafe fn show_window(&mut self, window: Window) {
-        (self.libx11.XMapWindow)(self.display, window);
-        (self.libx11.XRaiseWindow)(self.display, window);
-        (self.libx11.XFlush)(self.display);
-    }
-
-    unsafe fn update_window_title(&mut self, window: Window, title: &str) {
-        let c_title = std::ffi::CString::new(title).unwrap();
-
-        (self.libx11.Xutf8SetWMProperties)(
-            self.display,
-            window,
-            c_title.as_ptr(),
-            c_title.as_ptr(),
-            std::ptr::null_mut(),
-            0 as libc::c_int,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        (self.libx11.XChangeProperty)(
-            self.display,
-            window,
-            self.extensions.net_wm_name,
-            self.extensions.utf8_string,
-            8 as libc::c_int,
-            PropModeReplace,
-            c_title.as_ptr() as *mut libc::c_uchar,
-            libc::strlen(c_title.as_ptr()) as libc::c_int,
-        );
-        (self.libx11.XChangeProperty)(
-            self.display,
-            window,
-            self.extensions.net_wm_icon_name,
-            self.extensions.utf8_string,
-            8 as libc::c_int,
-            PropModeReplace,
-            c_title.as_ptr() as *mut libc::c_uchar,
-            libc::strlen(c_title.as_ptr()) as libc::c_int,
-        );
-        (self.libx11.XFlush)(self.display);
-    }
-
+    // TODO: right now it just exits early if fullscreen is false.
+    // should be able to able to go back from fullscreen to windowed instead
     unsafe fn set_fullscreen(&mut self, window: Window, fullscreen: bool) {
         let wm_state = (self.libx11.XInternAtom)(
             self.display,
@@ -355,43 +587,77 @@ impl X11Display {
         );
         let wm_fullscreen = (self.libx11.XInternAtom)(
             self.display,
-            b"_NET_WM_STATE_FULLSCREEN\x00" as *const u8 as *const _,
-            false as _,
-        );
-
-        // EWMH 标准做法：向根窗口发送 ClientMessage 告知窗口管理器
-        let mut data = [0isize; 5];
-
-        // 核心逻辑：
-        // _NET_WM_STATE_REMOVE = 0 (退出全屏)
-        // _NET_WM_STATE_ADD    = 1 (进入全屏)
-        data[0] = if fullscreen { 1 } else { 0 };
-        data[1] = wm_fullscreen as isize;
-        data[2] = 0; // 第二个属性（如果需要同时切换两个状态，如 StayOnTop）
-        data[3] = 1; // 源指示器 (1 表示应用程序)
-
-        let mut ev = XClientMessageEvent {
-            type_0: 33, // ClientMessage
-            serial: 0,
-            send_event: true as _,
-            message_type: wm_state,
-            window,
-            display: self.display,
-            format: 32,
-            data: ClientMessageData {
-                l: std::mem::transmute::<[isize; 5], [i64; 5]>(data),
+            if fullscreen {
+                b"_NET_WM_STATE_FULLSCREEN\x00" as *const u8 as *const _
+            } else {
+                b"\x00" as *const u8 as *const _
             },
-        };
-
-        (self.libx11.XSendEvent)(
-            self.display as _,
-            self.root,
             false as _,
-            (1048576 | 131072) as _,
-            &mut ev as *mut XClientMessageEvent as *mut _,
         );
 
+        // this is the first method to make window fullscreen
+        // hide it, change _NET_WM_STATE_FULLSCREEN property and than show it back
+        // someone on stackoverflow mentioned that this is not working on ubuntu/unity though
+        {
+            (self.libx11.XLowerWindow)(self.display, window);
+            (self.libx11.XUnmapWindow)(self.display, window);
+            (self.libx11.XSync)(self.display, false as _);
+
+            let mut atoms: [Atom; 2] = [wm_fullscreen, 0 as _];
+            (self.libx11.XChangeProperty)(
+                self.display,
+                window,
+                wm_state,
+                4 as _,
+                32,
+                PropModeReplace,
+                atoms.as_mut_ptr() as *mut _ as *mut _,
+                1,
+            );
+            (self.libx11.XMapWindow)(self.display, window);
+            (self.libx11.XRaiseWindow)(self.display, window);
+            (self.libx11.XFlush)(self.display);
+        }
+
+        // however, this is X, so just in case - the second method
+        // send ClientMessage to the window with request to change property to fullscreen
+        {
+            let mut data = [0isize; 5];
+
+            data[0] = 1;
+            data[1] = wm_fullscreen as isize;
+            data[2] = 0;
+
+            let mut ev = XClientMessageEvent {
+                type_0: 33,
+                serial: 0,
+                send_event: true as _,
+                message_type: wm_state,
+                window,
+                display: self.display,
+                format: 32,
+                data: ClientMessageData {
+                    l: std::mem::transmute(data),
+                },
+            };
+            (self.libx11.XSendEvent)(
+                self.display as _,
+                self.root,
+                false as _,
+                (1048576 | 131072) as _,
+                &mut ev as *mut XClientMessageEvent as *mut _,
+            );
+        }
+    }
+
+    unsafe fn set_window_size(&mut self, window: Window, new_width: i32, new_height: i32) {
+        (self.libx11.XResizeWindow)(self.display, window, new_width, new_height);
         (self.libx11.XFlush)(self.display);
+    }
+
+    /// Set the window position in screen coordinates.
+    unsafe fn set_window_position(&mut self, window: Window, new_x: i32, new_y: i32) {
+        (self.libx11.XMoveWindow)(self.display, window, new_x, new_y);
     }
 
     pub unsafe fn set_cursor_grab(&mut self, window: Window, grab: bool) {
@@ -425,198 +691,12 @@ impl X11Display {
 
         (self.libx11.XFlush)(self.display);
     }
-    unsafe fn query_window_size(&mut self, window: Window) -> (i32, i32) {
-        let mut attribs: XWindowAttributes = std::mem::zeroed();
-        (self.libx11.XGetWindowAttributes)(self.display, window, &mut attribs);
-        (attribs.width, attribs.height)
-    }
-
-    unsafe fn process_event(
-        &mut self,
-        context: &mut GraphicsContext,
-        event_handler: &mut dyn EventHandler,
-        event: &mut XEvent,
-    ) {
-        match (*event).type_0 {
-            2 => {
-                let keycode = (*event).xkey.keycode as libc::c_int;
-                let key = self.translate_key(keycode);
-                let repeat = self.repeated_keycodes[(keycode & 0xff) as usize];
-                self.repeated_keycodes[(keycode & 0xff) as usize] = true;
-                let mods = self.translate_mod((*event).xkey.state as libc::c_int);
-                if key != crate::event::KeyCode::Unknown {
-                    event_handler.key_down_event(
-                        context.with_display(&mut *self),
-                        key,
-                        mods,
-                        repeat,
-                    );
-                }
-                let mut keysym: KeySym = 0;
-                (self.libx11.XLookupString)(
-                    &mut (*event).xkey,
-                    std::ptr::null_mut(),
-                    0 as libc::c_int,
-                    &mut keysym,
-                    std::ptr::null_mut(),
-                );
-                let chr = self.keysym_to_unicode(keysym);
-                if chr > 0 {
-                    if let Some(chr) = std::char::from_u32(chr as u32) {
-                        event_handler.char_event(
-                            context.with_display(&mut *self),
-                            chr,
-                            mods,
-                            repeat,
-                        );
-                    }
-                }
-            }
-            3 => {
-                let keycode = (*event).xkey.keycode;
-                let key = self.translate_key(keycode as _);
-                self.repeated_keycodes[(keycode & 0xff) as usize] = false;
-                if key != crate::event::KeyCode::Unknown {
-                    let mods = self.translate_mod((*event).xkey.state as libc::c_int);
-                    event_handler.key_up_event(context.with_display(&mut *self), key, mods);
-                }
-            }
-            4 => {
-                let btn = self.translate_mouse_button((*event).xbutton.button as _);
-                let x = (*event).xmotion.x as libc::c_float;
-                let y = (*event).xmotion.y as libc::c_float;
-
-                if btn != crate::event::MouseButton::Unknown {
-                    event_handler.mouse_button_down_event(
-                        context.with_display(&mut *self),
-                        btn,
-                        x,
-                        y,
-                    );
-                } else {
-                    match (*event).xbutton.button {
-                        4 => {
-                            event_handler.mouse_wheel_event(
-                                context.with_display(&mut *self),
-                                0.0,
-                                1.0,
-                            );
-                        }
-                        5 => {
-                            event_handler.mouse_wheel_event(
-                                context.with_display(&mut *self),
-                                0.0,
-                                -1.0,
-                            );
-                        }
-                        6 => {
-                            event_handler.mouse_wheel_event(
-                                context.with_display(&mut *self),
-                                1.0,
-                                0.0,
-                            );
-                        }
-                        7 => {
-                            event_handler.mouse_wheel_event(
-                                context.with_display(&mut *self),
-                                -1.0,
-                                0.0,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            5 => {
-                let btn = self.translate_mouse_button((*event).xbutton.button as _);
-                let x = (*event).xmotion.x as libc::c_float;
-                let y = (*event).xmotion.y as libc::c_float;
-
-                if btn != crate::event::MouseButton::Unknown {
-                    event_handler.mouse_button_up_event(
-                        context.with_display(&mut *self),
-                        btn,
-                        x,
-                        y,
-                    );
-                }
-            }
-            7 => {
-                // Mouse Enter
-            }
-            8 => {
-                // Mouse Leave
-            }
-            6 => {
-                let x = (*event).xmotion.x as libc::c_float;
-                let y = (*event).xmotion.y as libc::c_float;
-                event_handler.mouse_motion_event(context.with_display(&mut *self), x, y);
-            }
-            22 => {
-                if (*event).xconfigure.width != self.data.screen_width
-                    || (*event).xconfigure.height != self.data.screen_height
-                {
-                    let width = (*event).xconfigure.width;
-                    let height = (*event).xconfigure.height;
-                    self.data.screen_width = width;
-                    self.data.screen_height = height;
-                    event_handler.resize_event(
-                        context.with_display(&mut *self),
-                        width as f32,
-                        height as f32,
-                    );
-                }
-            }
-            33 => {
-                if (*event).xclient.message_type == self.extensions.wm_protocols {
-                    let protocol = (*event).xclient.data.l[0 as libc::c_int as usize] as Atom;
-                    if protocol == self.extensions.wm_delete_window {
-                        self.data.quit_requested = true
-                    }
-                }
-            }
-            // SelectionRequest
-            30 => {
-                // // some other app is waiting for clibpoard content
-                // // need to make appropriate XSelectionEvent - response for this request
-                // // only UTF8_STRING request is actually supported
-                clipboard::respond_to_clipboard_request(self, event);
-            }
-            // SelectionClear
-            29 => {}
-            17 => {}
-
-            // GenericEvent
-            35 if Some((*event).xcookie.extension) == self.xi_extension_opcode => {
-                if (*event).xcookie.evtype == xi_input::XI_RawMotion {
-                    let (dx, dy) = self.libxi.read_cookie(&mut (*event).xcookie, self.display);
-                    event_handler.raw_mouse_motion(
-                        context.with_display(&mut *self),
-                        dx as f32,
-                        dy as f32,
-                    );
-                }
-            }
-            _ => {}
-        };
-
-        if self.data.quit_requested && !self.data.quit_ordered {
-            event_handler.quit_requested_event(context.with_display(&mut *self));
-            if self.data.quit_requested {
-                self.data.quit_ordered = true
-            }
-        }
-    }
-
     pub unsafe fn set_cursor(&mut self, window: Window, cursor: Option<CursorIcon>) {
         let libx11 = &mut self.libx11;
         let display = self.display;
 
         let cursor = match cursor {
-            None => {
-                // empty_cursor was created during create_window
-                self.empty_cursor.unwrap()
-            }
+            None => self.empty_cursor,
             Some(cursor_icon) => *self.cursor_cache.entry(cursor_icon).or_insert_with(|| {
                 (libx11.XCreateFontCursor)(
                     display,
@@ -640,95 +720,175 @@ impl X11Display {
         (libx11.XDefineCursor)(display, window, cursor);
     }
 
-    // pub unsafe fn process_requests(&mut self, window: Window, event_handler: &mut super::UserData) {
-    //     let context = data.get_context();
-
-    //     if let Some(cursor) = self.data.cursor_requested.take() {
-    //         self.set_cursor(window, Some(cursor));
-    //     }
-    //     match self.data.show_mouse_requested.take() {
-    //         Some(true) => self.set_cursor(window, Some(CursorIcon::Default)),
-    //         Some(false) => self.set_cursor(window, None),
-    //         None => {}
-    //     }
-    //     if let Some(fullscreen) = self.data.fullscreen_requested.take() {
-    //         self.set_fullscreen(window, fullscreen);
-    //     }
-    //     if let Some(grab) = self.data.cursor_grab_requested.take() {
-    //         self.set_cursor_grab(window, grab);
-    //     }
+    fn process_request(&mut self, request: Request) {
+        use Request::*;
+        unsafe {
+            match request {
+                ScheduleUpdate => {
+                    self.update_requested = true;
+                }
+                SetCursorGrab(grab) => self.set_cursor_grab(self.window, grab),
+                ShowMouse(show) => {
+                    self.cursor_visible = show;
+                    self.set_cursor(self.window, self.cursor_visible.then_some(self.cursor_icon));
+                }
+                SetMouseCursor(icon) => {
+                    self.cursor_icon = icon;
+                    self.set_cursor(self.window, self.cursor_visible.then_some(self.cursor_icon));
+                }
+                SetWindowSize {
+                    new_width,
+                    new_height,
+                } => self.set_window_size(self.window, new_width as _, new_height as _),
+                SetWindowPosition { new_x, new_y } => {
+                    self.set_window_position(self.window, new_x as _, new_y as _)
+                }
+                SetFullscreen(fullscreen) => self.set_fullscreen(self.window, fullscreen),
+                ShowKeyboard(..) => {
+                    eprintln!("Not implemented for X11")
+                }
+                SetImePosition { x, y } => {
+                    if self.ime_pos != (x as i32, y as i32) {
+                        self.ime_pos = (x as i32, y as i32);
+                        if !self.xic.is_null() {
+                            let pt = libx11::XPoint {
+                                x: x as libc::c_short,
+                                y: y as libc::c_short,
+                            };
+                            let preedit_attr = (self.libx11.XVaCreateNestedList)(
+                                0,
+                                libx11::XNSpotLocation.as_ptr() as *const core::ffi::c_char,
+                                &pt as *const libx11::XPoint,
+                                std::ptr::null::<core::ffi::c_void>(),
+                            );
+                            if !preedit_attr.is_null() {
+                                let ret = (self.libx11.XSetICValues)(
+                                    self.xic,
+                                    libx11::XNPreeditAttributes.as_ptr() as *const core::ffi::c_char,
+                                    preedit_attr,
+                                    std::ptr::null::<core::ffi::c_void>(),
+                                );
+                                if !ret.is_null() {
+                                    let err_str = std::ffi::CStr::from_ptr(ret).to_string_lossy();
+                                    eprintln!("WARNING: XSetICValues(XNPreeditAttributes) returned attribute: {}", err_str);
+                                }
+                                (self.libx11.XFree)(preedit_attr);
+                            }
+                        }
+                    }
+                }
+                SetImeEnabled(enabled) => {
+                    if !enabled {
+                        self.preedit_text.clear();
+                        self.pending_preedit_update = true;
+                    }
+                    if !self.xic.is_null() {
+                        if enabled {
+                            (self.libx11.XSetICFocus)(self.xic);
+                        } else {
+                            (self.libx11.XUnsetICFocus)(self.xic);
+                        }
+                    }
+                }
+                UpdateTextInputState { .. } => {}
+            }
+        }
+    }
 }
 
 unsafe fn glx_main_loop<F>(
     mut display: X11Display,
     conf: &crate::conf::Conf,
     f: &mut Option<F>,
+    screen: i32,
 ) -> Result<(), X11Display>
 where
-    F: 'static + FnOnce(&mut Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
-    let mut glx = match glx::Glx::init(&mut display) {
-        Some(glx) => glx,
+    let mut glx = match glx::Glx::init(&mut display.libx11, display.display, screen, conf) {
+        Ok(glx) => glx,
         _ => return Err(display),
     };
     let visual = glx.visual;
     let depth = glx.depth;
-    let window = display.create_window(visual, depth, conf);
-    display.window = window;
-    let (glx_context, glx_window) = glx.create_context(&mut display, window);
+    display.window =
+        display
+            .libx11
+            .create_window(display.root, display.display, visual, depth, conf);
+
+    let (glx_context, glx_window) = glx.create_context(display.display, display.window);
     glx.swap_interval(
-        &mut display,
+        display.display,
         glx_window,
         glx_context,
         conf.platform.swap_interval.unwrap_or(1),
     );
     gl::load_gl_funcs(|proc| glx.libgl.get_procaddr(proc));
 
+    display.init_drag_n_drop();
     if !conf.headless {
-        display.show_window(window);
-    }
-
-    if conf.fullscreen {
-        display.set_fullscreen(window, true);
+        display.libx11.show_window(display.display, display.window);
     }
 
     (display.libx11.XFlush)(display.display);
 
-    let (w, h) = display.query_window_size(window);
+    let (w, h) = display
+        .libx11
+        .query_window_size(display.display, display.window);
 
-    display.data.screen_width = w;
-    display.data.screen_height = h;
-
-    let mut context = GraphicsContext::new(gl::is_gl2());
-
-    let mut data = (f.take().unwrap())(context.with_display(&mut display));
-
-    while !display.data.quit_ordered {
-        {
-            glx.make_current(&mut display, glx_window, glx_context);
-
-            let count = (display.libx11.XPending)(display.display);
-            for _ in 0..count {
-                let mut event = _XEvent { type_0: 0 };
-                (display.libx11.XNextEvent)(display.display, &mut event);
-
-                display.process_event(&mut context, &mut *data, &mut event);
-            }
-        }
-
-        data.update(context.with_display(&mut display));
-        data.draw(context.with_display(&mut display));
-
-        glx.swap_buffers(&mut display, glx_window);
-
-        (display.libx11.XFlush)(display.display);
-        //display.process_requests(window, &mut data);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let clipboard = Box::new(clipboard::X11Clipboard::new(
+        display.libx11.clone(),
+        display.display,
+        display.window,
+    ));
+    crate::set_display(NativeDisplayData {
+        high_dpi: conf.high_dpi,
+        dpi_scale: display.libx11.update_system_dpi(display.display),
+        blocking_event_loop: conf.platform.blocking_event_loop,
+        ..NativeDisplayData::new(w, h, tx, clipboard)
+    });
+    if conf.fullscreen {
+        display.set_fullscreen(display.window, true);
     }
 
-    glx.destroy_context(&mut display, glx_window, glx_context);
+    let mut event_handler = (f.take().unwrap())();
 
-    (display.libx11.XUnmapWindow)(display.display, window);
-    (display.libx11.XDestroyWindow)(display.display, window);
+    while !crate::native_display().try_lock().unwrap().quit_ordered {
+        while let Ok(request) = rx.try_recv() {
+            display.process_request(request);
+        }
+        glx.make_current(display.display, glx_window, glx_context);
+
+        let mut count = (display.libx11.XPending)(display.display);
+        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+        if block_on_wait {
+            // if there are multiple events pending, it is still desired to process
+            // them all in one frame.
+            // However, when there are no events in the queue, +1 hack
+            // will block main thread and release the cpu until the new event.
+            count += 1;
+        }
+
+        for _ in 0..count {
+            let mut xevent = _XEvent { type_0: 0 };
+            (display.libx11.XNextEvent)(display.display, &mut xevent);
+            display.process_event(&mut xevent, &mut *event_handler);
+        }
+
+        if !conf.platform.blocking_event_loop || display.update_requested {
+            display.update_requested = false;
+            event_handler.update();
+            event_handler.draw();
+
+            glx.swap_buffers(display.display, glx_window);
+            (display.libx11.XFlush)(display.display);
+        }
+    }
+
+    glx.destroy_context(display.display, glx_window, glx_context);
+    (display.libx11.XUnmapWindow)(display.display, display.window);
+    (display.libx11.XDestroyWindow)(display.display, display.window);
     (display.libx11.XCloseDisplay)(display.display);
 
     Ok(())
@@ -740,96 +900,127 @@ unsafe fn egl_main_loop<F>(
     f: &mut Option<F>,
 ) -> Result<(), X11Display>
 where
-    F: 'static + FnOnce(&mut Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
-    let mut egl_lib = match egl::LibEgl::try_load() {
+    let mut egl_lib = match egl::LibEgl::try_load().ok() {
         Some(glx) => glx,
         _ => return Err(display),
     };
 
-    let window = display.create_window(std::ptr::null_mut(), 0, conf);
-    display.window = window;
+    display.window =
+        display
+            .libx11
+            .create_window(display.root, display.display, std::ptr::null_mut(), 0, conf);
+
     let (context, config, egl_display) = egl::create_egl_context(
         &mut egl_lib,
         display.display as *mut _,
         conf.platform.framebuffer_alpha,
+        conf.sample_count,
     )
     .unwrap();
 
-    let egl_surface = (egl_lib.eglCreateWindowSurface.unwrap())(
-        egl_display,
-        config,
-        window,
-        std::ptr::null_mut(),
-    );
+    let egl_surface =
+        (egl_lib.eglCreateWindowSurface)(egl_display, config, display.window, std::ptr::null_mut());
 
-    if egl_surface == /* EGL_NO_SURFACE  */ std::ptr::null_mut() {
+    if egl_surface.is_null() {
+        // == EGL_NO_SURFACE
         panic!("surface creation failed");
     }
-    if (egl_lib.eglMakeCurrent.unwrap())(egl_display, egl_surface, egl_surface, context) == 0 {
+    if (egl_lib.eglMakeCurrent)(egl_display, egl_surface, egl_surface, context) == 0 {
         panic!("eglMakeCurrent failed");
+    }
+
+    if (egl_lib.eglSwapInterval)(egl_display, conf.platform.swap_interval.unwrap_or(1)) == 0 {
+        eprintln!("eglSwapInterval failed");
     }
 
     crate::native::gl::load_gl_funcs(|proc| {
         let name = std::ffi::CString::new(proc).unwrap();
-        egl_lib
-            .eglGetProcAddress
-            .expect("non-null function pointer")(name.as_ptr() as _)
+        (egl_lib.eglGetProcAddress)(name.as_ptr() as _)
     });
 
+    display.init_drag_n_drop();
     if !conf.headless {
-        display.show_window(window);
+        display.libx11.show_window(display.display, display.window);
     }
+    let (w, h) = display
+        .libx11
+        .query_window_size(display.display, display.window);
 
+    let (tx, rx) = std::sync::mpsc::channel();
+    let clipboard = Box::new(clipboard::X11Clipboard::new(
+        display.libx11.clone(),
+        display.display,
+        display.window,
+    ));
+    crate::set_display(NativeDisplayData {
+        high_dpi: conf.high_dpi,
+        dpi_scale: display.libx11.update_system_dpi(display.display),
+        blocking_event_loop: conf.platform.blocking_event_loop,
+        ..NativeDisplayData::new(w, h, tx, clipboard)
+    });
     if conf.fullscreen {
-        display.set_fullscreen(window, true);
+        display.set_fullscreen(display.window, true)
     }
 
     (display.libx11.XFlush)(display.display);
 
-    let mut context = GraphicsContext::new(gl::is_gl2());
+    let mut event_handler = (f.take().unwrap())();
 
-    let (w, h) = display.query_window_size(window);
-    display.data.screen_width = w;
-    display.data.screen_height = h;
-
-    let mut data = (f.take().unwrap())(context.with_display(&mut display));
-
-    while !display.data.quit_ordered {
-        let count = (display.libx11.XPending)(display.display);
-        for _ in 0..count {
-            let mut event = _XEvent { type_0: 0 };
-            (display.libx11.XNextEvent)(display.display, &mut event);
-
-            display.process_event(&mut context, &mut *data, &mut event);
+    while !crate::native_display().try_lock().unwrap().quit_ordered {
+        while let Ok(request) = rx.try_recv() {
+            display.process_request(request);
         }
 
-        data.update(context.with_display(&mut display));
-        data.draw(context.with_display(&mut display));
+        let mut count = (display.libx11.XPending)(display.display);
+        let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+        if block_on_wait {
+            // same thing as in glx loop, explained there
+            count += 1;
+        }
+        for _ in 0..count {
+            let mut xevent = _XEvent { type_0: 0 };
+            (display.libx11.XNextEvent)(display.display, &mut xevent);
+            display.process_event(&mut xevent, &mut *event_handler);
+        }
 
-        (egl_lib.eglSwapBuffers.unwrap())(egl_display, egl_surface);
-        (display.libx11.XFlush)(display.display);
+        if !conf.platform.blocking_event_loop || display.update_requested {
+            display.update_requested = false;
+            event_handler.update();
+            event_handler.draw();
 
-        //display.process_requests(window, &mut data);
+            (egl_lib.eglSwapBuffers)(egl_display, egl_surface);
+            (display.libx11.XFlush)(display.display);
+        }
     }
 
-    // (display.libx11.XUnmapWindow)(display.display, window);
-    // (display.libx11.XDestroyWindow)(display.display, window);
-    // (display.libx11.XCloseDisplay)(display.display);
+    (display.libx11.XUnmapWindow)(display.display, display.window);
+    (display.libx11.XDestroyWindow)(display.display, display.window);
+    (display.libx11.XCloseDisplay)(display.display);
 
     Ok(())
 }
 
-pub fn run<F>(conf: &crate::conf::Conf, f: &mut Option<F>) -> Option<()>
+pub fn run<F>(conf: &crate::conf::Conf, f: &mut Option<F>) -> Result<(), X11Error>
 where
-    F: 'static + FnOnce(&mut Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
     unsafe {
         let mut libx11 = LibX11::try_load()?;
+        let libxkbcommon = LibXkbCommon::try_load()?;
         let libxi = xi_input::LibXi::try_load()?;
 
         (libx11.XInitThreads)();
         (libx11.XrmInitialize)();
+
+        libc::setlocale(libc::LC_ALL, b"\0".as_ptr() as _);
+        let loc_res = libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr() as _);
+
+        let mod_res = (libx11.XSetLocaleModifiers)(b"\0".as_ptr() as _);
+        if mod_res.is_null() {
+            eprintln!("WARNING: XSetLocaleModifiers returned NULL! (check $XMODIFIERS)");
+        }
 
         let x11_display = (libx11.XOpenDisplay)(std::ptr::null());
         if x11_display.is_null() {
@@ -853,42 +1044,55 @@ where
         // repeating KeyPress event it generates.
         (libx11.XkbSetDetectableAutoRepeat)(x11_display, true as _, std::ptr::null_mut());
 
-        let extensions = X11Extensions::new(&mut libx11, x11_display);
+        libx11.load_extensions(x11_display);
         let mut display = X11Display {
+            empty_cursor: x_cursor::create_empty_cursor(x11_display, x11_root, &mut libx11),
             display: x11_display,
-            screen: x11_screen,
             root: x11_root,
             window: 0,
             libx11,
+            libxkbcommon,
             libxi,
-            dpi_scale: 1.0,
-            extensions,
-            xi_extension_opcode: None,
             repeated_keycodes: [false; 256],
-            empty_cursor: None,
             cursor_cache: HashMap::new(),
-            data: Default::default(),
+            update_requested: true,
+            drag_n_drop: Default::default(),
+            cursor_icon: CursorIcon::Default,
+            cursor_visible: true,
+            xim: std::ptr::null_mut(),
+            xic: std::ptr::null_mut(),
+            ime_pos: (0, 0),
+            preedit_text: String::new(),
+            preedit_cursor: 0,
+            pending_preedit_update: false,
+            xim_callbacks: [libx11::XIMCallback {
+                client_data: std::ptr::null_mut(),
+                callback: None,
+            }; 4],
         };
-        display.update_system_dpi();
+
+        display
+            .libxi
+            .query_xi_extension(&mut display.libx11, display.display);
 
         match conf.platform.linux_x11_gl {
             crate::conf::LinuxX11Gl::GLXOnly => {
-                glx_main_loop(display, &conf, f).ok().unwrap();
+                glx_main_loop(display, conf, f, x11_screen).ok().unwrap();
             }
             crate::conf::LinuxX11Gl::EGLOnly => {
-                egl_main_loop(display, &conf, f).ok().unwrap();
+                egl_main_loop(display, conf, f).ok().unwrap();
             }
             crate::conf::LinuxX11Gl::GLXWithEGLFallback => {
-                if let Err(display) = glx_main_loop(display, &conf, f) {
-                    egl_main_loop(display, &conf, f).ok().unwrap();
+                if let Err(display) = glx_main_loop(display, conf, f, x11_screen) {
+                    egl_main_loop(display, conf, f).ok().unwrap();
                 }
             }
             crate::conf::LinuxX11Gl::EGLWithGLXFallback => {
-                if let Err(display) = egl_main_loop(display, &conf, f) {
-                    glx_main_loop(display, &conf, f).ok().unwrap();
+                if let Err(display) = egl_main_loop(display, conf, f) {
+                    glx_main_loop(display, conf, f, x11_screen).ok().unwrap();
                 }
             }
         }
     }
-    Some(())
+    Ok(())
 }

@@ -1,58 +1,99 @@
-/// Most backends happened to have exactly the same fields in their *Display struct
-/// Maybe something like this may in some public API some day?
-/// (important data from this struct is available through function like Context::screen_size)
-#[allow(dead_code)]
+#![allow(dead_code)]
+
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc;
+
+#[derive(Default)]
+pub(crate) struct DroppedFiles {
+    pub paths: Vec<std::path::PathBuf>,
+    pub bytes: Vec<Vec<u8>>,
+}
 pub(crate) struct NativeDisplayData {
     pub screen_width: i32,
     pub screen_height: i32,
+    pub screen_position: (u32, u32),
+    pub ime_enabled: bool,
     pub dpi_scale: f32,
     pub high_dpi: bool,
     pub quit_requested: bool,
     pub quit_ordered: bool,
-}
+    #[cfg(target_os = "android")]
+    pub native_requests: Box<dyn Fn(Request) + Send>,
+    #[cfg(not(target_os = "android"))]
+    pub native_requests: mpsc::Sender<Request>,
+    pub clipboard: Box<dyn Clipboard>,
+    pub dropped_files: DroppedFiles,
+    pub blocking_event_loop: bool,
 
-impl Default for NativeDisplayData {
-    fn default() -> NativeDisplayData {
+    #[cfg(target_vendor = "apple")]
+    pub view: crate::native::apple::frameworks::ObjcId,
+    #[cfg(target_os = "ios")]
+    pub view_ctrl: crate::native::apple::frameworks::ObjcId,
+    #[cfg(target_vendor = "apple")]
+    pub gfx_api: crate::conf::AppleGfxApi,
+}
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for NativeDisplayData {}
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for NativeDisplayData {}
+
+impl NativeDisplayData {
+    pub fn new(
+        screen_width: i32,
+        screen_height: i32,
+        #[cfg(target_os = "android")] native_requests: Box<dyn Fn(Request) + Send>,
+        #[cfg(not(target_os = "android"))] native_requests: mpsc::Sender<Request>,
+        clipboard: Box<dyn Clipboard>,
+    ) -> NativeDisplayData {
         NativeDisplayData {
-            screen_width: 1,
-            screen_height: 1,
+            screen_width,
+            screen_height,
+            screen_position: (0, 0),
+            ime_enabled: false,
             dpi_scale: 1.,
             high_dpi: false,
             quit_requested: false,
             quit_ordered: false,
+            native_requests,
+            clipboard,
+            dropped_files: Default::default(),
+            blocking_event_loop: false,
+            #[cfg(target_vendor = "apple")]
+            gfx_api: crate::conf::AppleGfxApi::OpenGl,
+            #[cfg(target_vendor = "apple")]
+            view: std::ptr::null_mut(),
+            #[cfg(target_os = "ios")]
+            view_ctrl: std::ptr::null_mut(),
         }
     }
 }
 
-pub trait NativeDisplay: std::any::Any {
-    fn screen_size(&self) -> (f32, f32);
-    fn dpi_scale(&self) -> f32;
-    fn high_dpi(&self) -> bool;
-    fn order_quit(&mut self);
-    fn request_quit(&mut self);
-    fn cancel_quit(&mut self);
+#[derive(Debug)]
+pub(crate) enum Request {
+    ScheduleUpdate,
+    SetCursorGrab(bool),
+    ShowMouse(bool),
+    SetMouseCursor(crate::CursorIcon),
+    SetWindowSize { new_width: u32, new_height: u32 },
+    SetWindowPosition { new_x: u32, new_y: u32 },
+    SetFullscreen(bool),
+    ShowKeyboard(bool),
+    SetImePosition { x: i32, y: i32 },
+    SetImeEnabled(bool),
+    UpdateTextInputState {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+        is_password: bool,
+        is_multiline: bool,
+        element_id: u64,
+        max_length: usize,
+    },
+}
 
-    fn set_cursor_grab(&mut self, _grab: bool);
-    fn show_mouse(&mut self, _shown: bool);
-    fn set_mouse_cursor(&mut self, _cursor_icon: crate::CursorIcon);
-    fn set_window_size(&mut self, _new_width: u32, _new_height: u32);
-    fn set_fullscreen(&mut self, _fullscreen: bool);
-    fn clipboard_get(&mut self) -> Option<String>;
-    fn clipboard_set(&mut self, _data: &str);
-    fn dropped_file_count(&mut self) -> usize {
-        0
-    }
-    fn dropped_file_bytes(&mut self, _index: usize) -> Option<Vec<u8>> {
-        None
-    }
-    fn dropped_file_path(&mut self, _index: usize) -> Option<std::path::PathBuf> {
-        None
-    }
-    fn show_keyboard(&mut self, _show: bool) {}
-
-    fn set_pause_resume_listener(&mut self, _listener: fn(bool)) {}
-
-    fn as_any(&mut self) -> &mut dyn std::any::Any;
+pub trait Clipboard: Send + Sync {
+    fn get(&mut self) -> Option<String>;
+    fn set(&mut self, string: &str);
 }
 
 pub mod module;
@@ -95,13 +136,10 @@ pub mod egl;
 
 // there is no glGetProcAddr on webgl, so its impossible to make "gl" module work
 // on macos.. well, there is, but way easier to just statically link to gl
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gl;
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm::webgl as gl;
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use apple::gl;
 
 pub mod query_stab;

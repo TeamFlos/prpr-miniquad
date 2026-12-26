@@ -16,7 +16,7 @@ wayland_interface!(
         (get_xdg_surface, "no", (xdg_surface_interface)),
         (pong, "u", ())
     ],
-    [("ping", "u")]
+    [(ping, "u", ())]
 );
 
 wayland_interface!(
@@ -30,7 +30,7 @@ wayland_interface!(
         (set_window_geometry, "iiii", ()),
         (ack_configure, "u", ())
     ],
-    [("configure", "u")]
+    [(configure, "u", ())]
 );
 
 wayland_interface!(
@@ -49,11 +49,11 @@ wayland_interface!(
         (set_min_size, "ii", ()),
         (set_maximized, "", ()),
         (unset_maximized, "", ()),
-        (set_fullscreen, "", (wl_output_interface)),
+        (set_fullscreen, "?o", (wl_output_interface)),
         (unset_fullscreen, "", ()),
         (set_minimized, "", ())
     ],
-    [("configure", "iia"), ("close", "")]
+    [(configure, "iia", ()), (close, "", ())]
 );
 
 wayland_interface!(
@@ -84,34 +84,31 @@ wayland_interface!(
         (grab, "ou", (wl_seat_interface)),
         (reposition, "3ou", (xdg_positioner_interface))
     ],
-    [("configure", "iiii"), ("popup_done", "")]
+    [(configure, "iiii", ()), (popup_done, "", ())]
 );
 
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub(crate) struct xdg_wm_base_listener {
-    pub ping:
-        Option<unsafe extern "C" fn(_: *mut std::ffi::c_void, _: *mut xdg_wm_base, _: u32) -> ()>,
-}
+crate::wl_listener!(
+    xdg_wm_base_listener,
+    xdg_wm_base,
+    xdg_wm_base_dummy,
+    fn ping(serial: core::ffi::c_uint),
+);
 
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub(crate) struct xdg_surface_listener {
-    pub configure:
-        Option<unsafe extern "C" fn(_: *mut std::ffi::c_void, _: *mut xdg_surface, _: u32) -> ()>,
-}
+crate::wl_listener!(
+    xdg_surface_listener,
+    xdg_surface,
+    xdg_surface_dummy,
+    fn configure(serial: core::ffi::c_uint),
+);
 
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub(crate) struct xdg_toplevel_listener {
-    pub configure: Option<
-        unsafe extern "C" fn(
-            _: *mut std::ffi::c_void,
-            _: *mut xdg_toplevel,
-            _: i32,
-            _: i32,
-            _: *mut wl_array,
-        ) -> (),
-    >,
-    pub close: Option<unsafe extern "C" fn(_: *mut std::ffi::c_void, _: *mut xdg_toplevel) -> ()>,
-}
+crate::wl_listener!(
+    xdg_toplevel_listener,
+    xdg_toplevel,
+    xdg_toplevel_dummy,
+    fn configure(
+        width: core::ffi::c_int,
+        height: core::ffi::c_int,
+        states: *mut wl_array,
+    ),
+    fn close(),
+);
