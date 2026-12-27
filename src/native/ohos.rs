@@ -1,8 +1,9 @@
 use crate::{
-    event::{EventHandler, KeyCode, TouchPhase},
-    native::egl::{self, LibEgl},
-    native::NativeDisplay,
-    GraphicsContext,
+    event::{EventHandler, KeyCode, KeyMods, TouchPhase},
+    native::{
+        egl::{self, LibEgl},
+        NativeDisplayData,
+    },
 };
 use hms_opengtx_binding::{
     ConfigDescription, EngineType, FrameRenderInfo, GameSceneInfo, GameType, LtpoMode,
@@ -10,6 +11,7 @@ use hms_opengtx_binding::{
 };
 use ohos_bundle_binding::get_bundle_info;
 use ohos_hilog_binding::{hilog_error, hilog_fatal, hilog_info};
+use ohos_ime_binding::IME;
 use ohos_init_binding::canIUse;
 use ohos_input_sys::input_manager::*;
 use ohos_qos_binding::{set_thread_qos, QosLevel::UserInteractive};
@@ -79,6 +81,7 @@ enum Message {
     Pause,
     Resume,
     Destroy,
+    Request(crate::native::Request),
 }
 
 unsafe impl Send for Message {}
@@ -94,39 +97,19 @@ fn send_message(message: Message) {
     })
 }
 
-struct OHOSDisplay {
-    screen_width: f32,
-    screen_height: f32,
-    #[allow(dead_code)]
-    fullscreen: bool,
-}
-
-impl NativeDisplay for OHOSDisplay {
-    fn screen_size(&self) -> (f32, f32) {
-        (self.screen_width as _, self.screen_height as _)
-    }
-    fn dpi_scale(&self) -> f32 {
-        1.
-    }
-    fn high_dpi(&self) -> bool {
-        true
-    }
-    fn order_quit(&mut self) {}
-    fn request_quit(&mut self) {}
-    fn cancel_quit(&mut self) {}
-    fn set_cursor_grab(&mut self, _grab: bool) {}
-    fn show_mouse(&mut self, _shown: bool) {}
-    fn set_mouse_cursor(&mut self, _cursor: crate::CursorIcon) {}
-    fn set_window_size(&mut self, _new_width: u32, _new_height: u32) {}
-    fn set_fullscreen(&mut self, _: bool) {}
-    fn clipboard_get(&mut self) -> Option<String> {
-        None
-    }
-    fn clipboard_set(&mut self, _: &str) {}
-
-    fn show_keyboard(&mut self, _: bool) {}
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self as _
+fn keycode_to_ime_character(keycode: KeyCode) -> Option<char> {
+    match keycode {
+        KeyCode::Key1 => Some('1'),
+        KeyCode::Key2 => Some('2'),
+        KeyCode::Key3 => Some('3'),
+        KeyCode::Key4 => Some('4'),
+        KeyCode::Key5 => Some('5'),
+        KeyCode::Key6 => Some('6'),
+        KeyCode::Key7 => Some('7'),
+        KeyCode::Key8 => Some('8'),
+        KeyCode::Key9 => Some('9'),
+        KeyCode::Key0 => Some('0'),
+        _ => None,
     }
 }
 
@@ -183,7 +166,7 @@ impl OpenGtxState {
             hilog_error!("HMS_OpenGTX_Activate failed: {}", err);
             return None;
         }
-        
+
         let mut state = OpenGtxState { context };
         state.dispatch_scene_info(width, height);
         hilog_info!("OpenGTX activated");
@@ -237,7 +220,6 @@ impl OpenGtxState {
     }
 }
 
-
 fn is_opengtx_enabled() -> bool {
     OPENGTX_ENABLED.load(Ordering::Acquire)
 }
@@ -261,28 +243,32 @@ fn tid_of(name: &str) -> Option<i32> {
 
 struct MainThreadState {
     libegl: LibEgl,
-    context: GraphicsContext,
     egl_display: egl::EGLDisplay,
     egl_config: egl::EGLConfig,
     egl_context: egl::EGLContext,
     surface: egl::EGLSurface,
-    display: OHOSDisplay,
     window: WindowRaw,
     event_handler: Box<dyn EventHandler>,
+    quit: bool,
+    fullscreen: bool,
+    update_requested: bool,
+    keymods: KeyMods,
     opengtx: Option<OpenGtxState>,
     dumped_threads_after_first_frame: bool,
-    quit: bool,
+    messages_tx: mpsc::Sender<Message>,
+    ime: Option<IME>,
+    ime_enabled: bool,
 }
 
 impl MainThreadState {
     unsafe fn destroy_surface(&mut self) {
-        (self.libegl.eglMakeCurrent.unwrap())(
+        (self.libegl.eglMakeCurrent)(
             self.egl_display,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        (self.libegl.eglDestroySurface.unwrap())(self.egl_display, self.surface);
+        (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
         self.surface = std::ptr::null_mut();
     }
 
@@ -291,7 +277,7 @@ impl MainThreadState {
         if !self.surface.is_null() {
             self.destroy_surface();
         }
-        self.surface = (self.libegl.eglCreateWindowSurface.unwrap())(
+        self.surface = (self.libegl.eglCreateWindowSurface)(
             self.egl_display,
             self.egl_config,
             window.0 as _,
@@ -299,14 +285,14 @@ impl MainThreadState {
         );
 
         if self.surface.is_null() {
-            let error = (self.libegl.eglGetError.unwrap())();
+            let error = (self.libegl.eglGetError)();
             hilog_fatal!(format!(
                 "Failed to create EGL window surface, EGL error: {}",
                 error
             ));
             return;
         }
-        let res = (self.libegl.eglMakeCurrent.unwrap())(
+        let res = (self.libegl.eglMakeCurrent)(
             self.egl_display,
             self.surface,
             self.surface,
@@ -314,15 +300,13 @@ impl MainThreadState {
         );
 
         if res == 0 {
-            let error = (self.libegl.eglGetError.unwrap())();
+            let error = (self.libegl.eglGetError)();
             hilog_fatal!(format!(
                 "Failed to make EGL context current, EGL error: {}",
                 error
             ));
         }
-        if let Some(egl_swap_interval) = self.libegl.eglSwapInterval {
-            egl_swap_interval(self.egl_display, 0);
-        }
+        (self.libegl.eglSwapInterval)(self.egl_display, 0);
     }
 
     fn process_message(&mut self, msg: Message) {
@@ -337,16 +321,13 @@ impl MainThreadState {
                 }
             },
             Message::SurfaceChanged {
-                window,
+                window: _,
                 width,
                 height,
             } => {
-                unsafe {
-                    self.update_surface(window);
-                }
-
-                self.display.screen_width = width as _;
-                self.display.screen_height = height as _;
+                let mut d = crate::native_display().lock().unwrap();
+                d.screen_width = width as _;
+                d.screen_height = height as _;
                 if is_opengtx_enabled() {
                     match &mut self.opengtx {
                         Some(opengtx) => opengtx.dispatch_scene_info(width, height),
@@ -358,11 +339,7 @@ impl MainThreadState {
                 } else if let Some(mut opengtx) = self.opengtx.take() {
                     opengtx.deactivate();
                 }
-                self.event_handler.resize_event(
-                    self.context.with_display(&mut self.display),
-                    width as _,
-                    height as _,
-                );
+                self.event_handler.resize_event(width as _, height as _);
             }
             Message::Touch {
                 phase,
@@ -371,75 +348,155 @@ impl MainThreadState {
                 y,
                 time,
             } => {
-                self.event_handler.touch_event(
-                    self.context.with_display(&mut self.display),
-                    phase,
-                    touch_id,
-                    x,
-                    y,
-                    time as f64 / 1000.,
-                );
+                self.event_handler
+                    .touch_event(phase, touch_id, x, y, time as f64 / 1000.);
             }
 
             Message::Character { character } => {
                 if let Some(character) = char::from_u32(character) {
-                    self.event_handler.char_event(
-                        self.context.with_display(&mut self.display),
-                        character,
-                        Default::default(),
-                        false,
-                    );
+                    self.event_handler
+                        .char_event(character, Default::default(), false);
                 }
             }
             Message::KeyDown { keycode } => {
-                self.event_handler.key_down_event(
-                    self.context.with_display(&mut self.display),
-                    keycode,
-                    Default::default(),
-                    false,
-                );
+                match keycode {
+                    KeyCode::LeftShift | KeyCode::RightShift => self.keymods.shift = true,
+                    KeyCode::LeftControl | KeyCode::RightControl => self.keymods.ctrl = true,
+                    KeyCode::LeftAlt | KeyCode::RightAlt => self.keymods.alt = true,
+                    KeyCode::LeftSuper | KeyCode::RightSuper => self.keymods.logo = true,
+                    _ => {}
+                }
+                self.event_handler
+                    .key_down_event(keycode, self.keymods, false);
+                if self.ime_enabled {
+                    if let Some(character) = keycode_to_ime_character(keycode) {
+                        self.event_handler
+                            .char_event(character, self.keymods, false);
+                    }
+                }
             }
             Message::KeyUp { keycode } => {
-                self.event_handler.key_up_event(
-                    self.context.with_display(&mut self.display),
-                    keycode,
-                    Default::default(),
-                );
+                match keycode {
+                    KeyCode::LeftShift | KeyCode::RightShift => self.keymods.shift = false,
+                    KeyCode::LeftControl | KeyCode::RightControl => self.keymods.ctrl = false,
+                    KeyCode::LeftAlt | KeyCode::RightAlt => self.keymods.alt = false,
+                    KeyCode::LeftSuper | KeyCode::RightSuper => self.keymods.logo = false,
+                    _ => {}
+                }
+                self.event_handler.key_up_event(keycode, self.keymods);
             }
-            Message::Pause => self
-                .event_handler
-                .window_minimized_event(self.context.with_display(&mut self.display)),
-            Message::Resume => self
-                .event_handler
-                .window_restored_event(self.context.with_display(&mut self.display)),
+            Message::Pause => self.event_handler.window_minimized_event(),
+            Message::Resume => self.event_handler.window_restored_event(),
             Message::Destroy => {
                 self.quit = true;
+                self.event_handler.quit_requested_event()
             }
+            Message::Request(req) => self.process_request(req),
         }
     }
 
+    fn process_request(&mut self, request: crate::native::Request) {
+        use crate::native::Request::*;
+
+        match request {
+            ScheduleUpdate => {
+                self.update_requested = true;
+            }
+            SetFullscreen(_) => {} //not support currently
+            ShowKeyboard(show) => {
+                if show {
+                    self.show_keyboard();
+                } else {
+                    self.hide_keyboard();
+                }
+            }
+            SetImeEnabled(enabled) => {
+                self.set_ime_enabled(enabled);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_ime_enabled(&mut self, enabled: bool) {
+        self.ime_enabled = enabled;
+
+        if enabled {
+            self.install_ime_callbacks();
+            if let Some(ime) = &self.ime {
+                ime.attach();
+            }
+        } else if let Some(ime) = &self.ime {
+            ime.detach();
+        }
+    }
+
+    fn show_keyboard(&mut self) {
+        self.install_ime_callbacks();
+        self.ime_enabled = true;
+        if let Some(ime) = &self.ime {
+            ime.show_keyboard();
+        }
+    }
+
+    fn hide_keyboard(&mut self) {
+        self.ime_enabled = false;
+        if let Some(ime) = &self.ime {
+            ime.hide_keyboard();
+        }
+    }
+
+    fn install_ime_callbacks(&mut self) {
+        let ime = self.ime.get_or_insert_with(|| IME::new(Default::default()));
+
+        let tx = self.messages_tx.clone();
+        ime.insert_text(move |text| {
+            for character in text.chars() {
+                let _ = tx.send(Message::Character {
+                    character: character as u32,
+                });
+            }
+        });
+
+        let tx = self.messages_tx.clone();
+        ime.on_delete(move |_count| {
+            let _ = tx.send(Message::KeyDown {
+                keycode: KeyCode::Backspace,
+            });
+            let _ = tx.send(Message::KeyUp {
+                keycode: KeyCode::Backspace,
+            });
+        });
+
+        let tx = self.messages_tx.clone();
+        ime.on_enter(move |_enter_key| {
+            let _ = tx.send(Message::KeyDown {
+                keycode: KeyCode::Enter,
+            });
+            let _ = tx.send(Message::KeyUp {
+                keycode: KeyCode::Enter,
+            });
+        });
+    }
+
     fn frame(&mut self) {
-        self.event_handler
-            .update(self.context.with_display(&mut self.display));
+        self.event_handler.update();
 
         if !self.surface.is_null() {
-            self.event_handler
-                .draw(self.context.with_display(&mut self.display));
-
+            self.event_handler.draw();
             unsafe {
                 if let Some(opengtx) = &mut self.opengtx {
                     opengtx.dispatch_frame_render_info();
                 }
-                (self.libegl.eglSwapBuffers.unwrap())(self.egl_display, self.surface);
+                (self.libegl.eglSwapBuffers)(self.egl_display, self.surface);
             }
-
             if !self.dumped_threads_after_first_frame {
                 self.dumped_threads_after_first_frame = true;
                 if is_opengtx_enabled() && self.opengtx.is_none() {
-                    self.opengtx = OpenGtxState::new(
-                        self.display.screen_width as i32,
-                        self.display.screen_height as i32,
-                    );
+                    let (width, height) = {
+                        let d = crate::native_display().lock().unwrap();
+                        (d.screen_width, d.screen_height)
+                    };
+                    self.opengtx = OpenGtxState::new(width, height);
                 }
             }
         }
@@ -496,8 +553,8 @@ pub unsafe extern "C" fn on_dispatch_key_event(
     let ret = OH_NativeXComponent_GetKeyEventAction(event, &mut action);
     assert!(ret == 0, "Get key event action failed");
 
-    let code = ohos_input_sys::key_code::Input_KeyCode::KEYCODE_FN;
-    let ret = OH_NativeXComponent_GetKeyEventCode(event, &mut std::mem::transmute(code));
+    let mut code = ohos_input_sys::key_code::Input_KeyCode::KEYCODE_UNKNOWN as i32;
+    let ret = OH_NativeXComponent_GetKeyEventCode(event, &mut code);
     assert!(ret == 0, "Get key event code failed");
 
     let keycode = keycodes::translate_keycode(code);
@@ -510,17 +567,22 @@ pub unsafe extern "C" fn on_dispatch_key_event(
 
 pub unsafe fn run<F>(conf: crate::conf::Conf, f: F)
 where
-    F: 'static + FnOnce(&mut crate::Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
     use std::panic;
     panic::set_hook(Box::new(|info| hilog_fatal!(info)));
-    let env = OHOS_ENV.as_ref().expect("OHOS_ENV is not initialized");
-    let exports = OHOS_EXPORTS
+    let env = (*std::ptr::addr_of!(OHOS_ENV))
+        .as_ref()
+        .expect("OHOS_ENV is not initialized");
+    let exports = (*std::ptr::addr_of!(OHOS_EXPORTS))
         .as_ref()
         .expect("OHOS_EXPORTS is not initialized");
     let xcomponent = XComponent::init(*env, *exports).expect("Failed to initialize XComponent");
     let _ = register_xcomponent_callbacks(&xcomponent);
-    OPENGTX_ENABLED.store(!std::path::Path::new(OPENGTX_DISABLE_FLAG_PATH).exists(), Ordering::Release);
+    OPENGTX_ENABLED.store(
+        !std::path::Path::new(OPENGTX_DISABLE_FLAG_PATH).exists(),
+        Ordering::Release,
+    );
     set_display_sync(&xcomponent);
     save_2in1_device();
     struct SendHack<F>(F);
@@ -529,8 +591,21 @@ where
 
     let (tx, rx) = mpsc::channel();
 
+    // On non-android targets `NativeDisplayData` expects an `mpsc::Sender<Request>`.
+    // Forward those requests into the main `Message` channel as `Message::Request`.
+    let (requests_tx, requests_rx) = mpsc::channel::<crate::native::Request>();
+    let requests_forward_tx = tx.clone();
+    thread::spawn(move || {
+        while let Ok(req) = requests_rx.recv() {
+            if requests_forward_tx.send(Message::Request(req)).is_err() {
+                break;
+            }
+        }
+    });
+
     let tx2 = tx.clone();
     MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx2));
+    let state_tx = tx.clone();
     thread::spawn(move || {
         //set thread QoS to USER INTERACTIVE
         let result = set_thread_qos(UserInteractive);
@@ -565,7 +640,8 @@ where
         let (egl_context, egl_config, egl_display) = crate::native::egl::create_egl_context(
             &mut libegl,
             std::ptr::null_mut(), /* EGL_DEFAULT_DISPLAY */
-            true,                 // force set rgba 8888 for ohos
+            true,                 /* force set rgba 8888 for ohos */
+            conf.sample_count,
         )
         .expect("Cant create EGL context");
 
@@ -574,41 +650,55 @@ where
 
         crate::native::gl::load_gl_funcs(|proc| {
             let name = std::ffi::CString::new(proc).unwrap();
-            (libegl.eglGetProcAddress.unwrap())(name.as_ptr() as _)
+            (libegl.eglGetProcAddress)(name.as_ptr() as _)
         });
 
-        let surface = (libegl.eglCreateWindowSurface.unwrap())(
+        let surface = (libegl.eglCreateWindowSurface)(
             egl_display,
             egl_config,
             window.0 as _,
             std::ptr::null_mut(),
         );
 
-        if (libegl.eglMakeCurrent.unwrap())(egl_display, surface, surface, egl_context) == 0 {
+        if (libegl.eglMakeCurrent)(egl_display, surface, surface, egl_context) == 0 {
             panic!();
         }
 
-        let mut context = GraphicsContext::new(gl::is_gl2());
+        let clipboard = Box::new(OHOSClipboard {});
 
-        let mut display = OHOSDisplay {
-            screen_width,
-            screen_height,
-            fullscreen: conf.fullscreen,
-        };
-        let event_handler = f.0(context.with_display(&mut display));
+        crate::set_or_replace_display(NativeDisplayData {
+            high_dpi: conf.high_dpi,
+            blocking_event_loop: conf.platform.blocking_event_loop,
+            ..NativeDisplayData::new(
+                screen_width as _,
+                screen_height as _,
+                requests_tx,
+                clipboard,
+            )
+        });
+        let event_handler = f.0();
         let mut s = MainThreadState {
             libegl,
             egl_display,
             egl_config,
             egl_context,
             surface,
-            context,
-            display,
-            window,
+            window: WindowRaw(std::ptr::null_mut()),
             event_handler,
             opengtx: None,
             dumped_threads_after_first_frame: false,
+            messages_tx: state_tx,
+            ime: None,
+            ime_enabled: false,
             quit: false,
+            fullscreen: conf.fullscreen,
+            update_requested: true,
+            keymods: KeyMods {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                logo: false,
+            },
         };
 
         unsafe {
@@ -630,17 +720,17 @@ where
             thread::yield_now();
         }
 
-        (s.libegl.eglMakeCurrent.unwrap())(
+        (s.libegl.eglMakeCurrent)(
             s.egl_display,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        (s.libegl.eglDestroySurface.unwrap())(s.egl_display, s.surface);
-        (s.libegl.eglDestroyContext.unwrap())(s.egl_display, s.egl_context);
-        (s.libegl.eglTerminate.unwrap())(s.egl_display);
+        (s.libegl.eglDestroySurface)(s.egl_display, s.surface);
+        (s.libegl.eglDestroyContext)(s.egl_display, s.egl_context);
+        (s.libegl.eglTerminate)(s.egl_display);
     });
-    
+
     xcomponent.on_surface_created(|xcomponent, win: WindowRaw| {
         send_message(Message::SurfaceCreated { window: win });
         let sz = xcomponent.size(win)?;
@@ -846,4 +936,20 @@ pub fn save_2in1_device() {
     // this Capability only shows true in 2in1 device.
     let is_2in1 = canIUse("SystemCapability.Security.Huks.CryptoExtension");
     IS_2IN1_DEVICE.store(is_2in1, Ordering::Relaxed);
+}
+
+pub struct OHOSClipboard {}
+impl OHOSClipboard {
+    pub fn new() -> OHOSClipboard {
+        OHOSClipboard {}
+    }
+}
+impl crate::native::Clipboard for OHOSClipboard {
+    fn get(&mut self) -> Option<String> {
+        // TODO: not support currently, needs to request permissions.
+        None
+    }
+    fn set(&mut self, _data: &str) {
+        // TODO: not support currently, needs to request permissions.
+    }
 }

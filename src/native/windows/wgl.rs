@@ -7,7 +7,7 @@ use winapi::{
     um::{errhandlingapi::GetLastError, wingdi::*},
 };
 
-use super::{Display, LibOpengl32};
+use super::{LibOpengl32, WindowsDisplay};
 
 pub const WGL_NUMBER_PIXEL_FORMATS_ARB: u32 = 0x2000;
 pub const WGL_SUPPORT_OPENGL_ARB: u32 = 0x2010;
@@ -162,6 +162,7 @@ pub unsafe fn gl_choose_fbconfig(
                 extra_diff +=
                     (desired.samples - current.samples) * (desired.samples - current.samples);
             }
+            #[allow(clippy::comparison_chain)]
             if missing < least_missing {
                 closest = Some(i);
             } else if missing == least_missing {
@@ -176,7 +177,7 @@ pub unsafe fn gl_choose_fbconfig(
             //  Least number of missing buffers is the most important heuristic,
             //  then color buffer size match and lastly size match for other buffers
 
-            if closest.map_or(false, |closest| closest == i) {
+            if closest == Some(i) {
                 least_missing = missing;
                 least_color_diff = color_diff;
                 least_extra_diff = extra_diff
@@ -207,11 +208,11 @@ unsafe fn get_wgl_proc_address<T>(libopengl32: &mut LibOpengl32, proc: &str) -> 
     if proc.is_null() {
         return None;
     }
-    return Some(std::mem::transmute_copy(&proc));
+    Some(std::mem::transmute_copy(&proc))
 }
 
 impl Wgl {
-    pub(crate) unsafe fn new(display: &mut Display) -> Wgl {
+    pub(crate) unsafe fn new(display: &mut WindowsDisplay) -> Wgl {
         let mut pfd: PIXELFORMATDESCRIPTOR = std::mem::zeroed();
         pfd.nSize = std::mem::size_of_val(&pfd) as _;
         pfd.nVersion = 1;
@@ -230,7 +231,7 @@ impl Wgl {
         if rc.is_null() {
             panic!("WGL: Failed to create dummy context");
         }
-        if (display.libopengl32.wglMakeCurrent)(display.msg_dc, rc) == false {
+        if !(display.libopengl32.wglMakeCurrent)(display.msg_dc, rc) {
             panic!("WGL: Failed to make context current");
         }
 
@@ -249,7 +250,7 @@ impl Wgl {
             if let Some(getExtensionsStringEXT) = GetExtensionsStringEXT {
                 let extensions = getExtensionsStringEXT();
 
-                if extensions.is_null() == false {
+                if !extensions.is_null() {
                     let extensions_string = std::ffi::CStr::from_ptr(extensions).to_string_lossy();
                     if extensions_string.contains(ext) {
                         return true;
@@ -259,7 +260,7 @@ impl Wgl {
 
             if let Some(getExtensionsStringARB) = GetExtensionsStringARB {
                 let extensions = getExtensionsStringARB((display.libopengl32.wglGetCurrentDC)());
-                if extensions.is_null() == false {
+                if !extensions.is_null() {
                     let extensions_string = std::ffi::CStr::from_ptr(extensions).to_string_lossy();
 
                     if extensions_string.contains(ext) {
@@ -267,7 +268,7 @@ impl Wgl {
                     }
                 }
             }
-            return false;
+            false
         };
 
         let arb_multisample = wgl_ext_supported("WGL_ARB_multisample");
@@ -294,7 +295,12 @@ impl Wgl {
         }
     }
 
-    unsafe fn wgl_attrib(&self, display: &mut Display, pixel_format: i32, attrib: i32) -> i32 {
+    unsafe fn wgl_attrib(
+        &self,
+        display: &mut WindowsDisplay,
+        pixel_format: i32,
+        attrib: i32,
+    ) -> i32 {
         let mut value = 0;
         if !(self.GetPixelFormatAttribivARB.unwrap())(
             display.dc,
@@ -306,10 +312,10 @@ impl Wgl {
         ) {
             panic!("WGL: Failed to retrieve pixel format attribute");
         }
-        return value;
+        value
     }
 
-    unsafe fn wgl_find_pixel_format(&self, display: &mut Display, sample_count: i32) -> u32 {
+    unsafe fn wgl_find_pixel_format(&self, display: &mut WindowsDisplay, sample_count: i32) -> u32 {
         let native_count = self.wgl_attrib(display, 1, WGL_NUMBER_PIXEL_FORMATS_ARB as _);
         let mut usable_configs = vec![GlFbconfig::default(); native_count as usize];
 
@@ -348,26 +354,29 @@ impl Wgl {
         }
         assert!(usable_count > 0);
 
-        let mut desired = GlFbconfig::default();
-        desired.red_bits = 8;
-        desired.green_bits = 8;
-        desired.blue_bits = 8;
-        desired.alpha_bits = 8;
-        desired.depth_bits = 24;
-        desired.stencil_bits = 8;
-        desired.doublebuffer = true;
-        desired.samples = sample_count;
-        let closest = gl_choose_fbconfig(&mut desired, &usable_configs[..]);
         let mut pixel_format = 0;
-        if let Some(closest) = closest {
-            pixel_format = usable_configs[closest].handle;
+        #[allow(clippy::field_reassign_with_default)]
+        {
+            let mut desired = GlFbconfig::default();
+            desired.red_bits = 8;
+            desired.green_bits = 8;
+            desired.blue_bits = 8;
+            desired.alpha_bits = 8;
+            desired.depth_bits = 24;
+            desired.stencil_bits = 8;
+            desired.doublebuffer = true;
+            desired.samples = sample_count;
+            let closest = gl_choose_fbconfig(&mut desired, &usable_configs[..]);
+            if let Some(closest) = closest {
+                pixel_format = usable_configs[closest].handle;
+            }
         }
         pixel_format
     }
 
     pub(crate) unsafe fn create_context(
         &mut self,
-        display: &mut Display,
+        display: &mut WindowsDisplay,
         sample_count: i32,
         swap_interval: i32,
     ) -> HGLRC {
@@ -388,59 +397,67 @@ impl Wgl {
         if SetPixelFormat(display.dc, pixel_format as _, &pfd) == 0 {
             panic!("WGL: Failed to set selected pixel format!");
         }
-
-        // if !self.arb_create_context {
-        //     panic!("WGL: ARB_create_context required!\n");
-        // }
-        // if !self.arb_create_context_profile {
-        //     panic!("WGL: ARB_create_context_profile required!");
-        // }
-
         // CreateContextAttribsARB is supposed to create the context with
         // the highest version version possible
-        // but, somehow, sometimes, it creates 2.1 context when 3.2 is in fact available
-        // so this is a workaround: try to create 3.2, and if it fails, go for 2.1
-        let attrs = [
-            WGL_CONTEXT_MAJOR_VERSION_ARB,
-            3,
-            2,
-            WGL_CONTEXT_MINOR_VERSION_ARB,
-            3,
-            1,
-            WGL_CONTEXT_FLAGS_ARB,
-            WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB,
-            WGL_CONTEXT_PROFILE_MASK_ARB,
-            WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-        ];
-        let mut gl_ctx = self.CreateContextAttribsARB.unwrap()(
-            display.dc,
-            std::ptr::null_mut(),
-            attrs.as_ptr() as *const _,
-        );
-
-        if gl_ctx.is_null() {
-            println!("WGL: failed to create 3.2 context, trying 2.1");
-
+        // but, somehow, sometimes, it creates 2.1 context when 3.1 is in fact available
+        // so this is a workaround: try to create 3.1, and if it fails, go for 2.1
+        let gl_ctx = if self.arb_create_context
+            && self.arb_create_context_profile
+            && self.CreateContextAttribsARB.is_some()
+        {
+            let create_context_attribs = self.CreateContextAttribsARB.unwrap();
             let attrs = [
                 WGL_CONTEXT_MAJOR_VERSION_ARB,
-                2,
+                3,
                 WGL_CONTEXT_MINOR_VERSION_ARB,
                 1,
                 WGL_CONTEXT_FLAGS_ARB,
+                WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB,
+                WGL_CONTEXT_PROFILE_MASK_ARB,
                 WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
                 0,
                 0,
             ];
-            gl_ctx = self.CreateContextAttribsARB.unwrap()(
+            let mut ctx = create_context_attribs(
                 display.dc,
                 std::ptr::null_mut(),
                 attrs.as_ptr() as *const _,
             );
-        }
+
+            if ctx.is_null() {
+                eprintln!("WGL: failed to create 3.1 context, trying 2.1");
+
+                let attrs = [
+                    WGL_CONTEXT_MAJOR_VERSION_ARB,
+                    2,
+                    WGL_CONTEXT_MINOR_VERSION_ARB,
+                    1,
+                    WGL_CONTEXT_FLAGS_ARB,
+                    WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+                    0,
+                    0,
+                ];
+                ctx = create_context_attribs(
+                    display.dc,
+                    std::ptr::null_mut(),
+                    attrs.as_ptr() as *const _,
+                );
+            }
+
+            if ctx.is_null() {
+                eprintln!("WGL: failed to create ARB context, falling back to legacy wglCreateContext");
+                (display.libopengl32.wglCreateContext)(display.dc)
+            } else {
+                ctx
+            }
+        } else {
+            (display.libopengl32.wglCreateContext)(display.dc)
+        };
+
         if gl_ctx.is_null() {
             let err = GetLastError();
             if err == (0xc0070000 | ERROR_INVALID_VERSION_ARB) {
-                panic!("WGL: Driver does not support OpenGL version 3.3");
+                panic!("WGL: Driver does not support requested OpenGL version");
             } else if err == (0xc0070000 | ERROR_INVALID_PROFILE_ARB) {
                 panic!("WGL: Driver does not support the requested OpenGL profile");
             } else if err == (0xc0070000 | ERROR_INCOMPATIBLE_DEVICE_CONTEXTS_ARB) {

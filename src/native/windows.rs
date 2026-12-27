@@ -1,29 +1,105 @@
-use crate::{
-    conf::{Conf, Icon},
-    event::{KeyMods, MouseButton, TouchPhase},
-    native::NativeDisplayData,
-    Context, CursorIcon, EventHandler, GraphicsContext,
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    sync::atomic::AtomicU64,
 };
 
-use std::{
-    ptr::{self, null_mut},
-    sync::atomic::AtomicU64,
+use crate::{
+    CursorIcon, EventHandler, TouchPhase, conf::{Conf, Icon}, event::{KeyMods, MouseButton}, native::{NativeDisplayData, Request}
 };
 
 use winapi::{
     shared::{
-        minwindef::{DWORD, HINSTANCE, HIWORD, LOWORD, LPARAM, LRESULT, UINT, WPARAM},
-        ntdef::{HRESULT, NULL},
-        windef::{HCURSOR, HDC, HICON, HMONITOR, HWND, POINT, RECT},
+        hidusage::{HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC},
+        minwindef::{DWORD, HIWORD, LOWORD, LPARAM, LRESULT, MAX_PATH, TRUE, UINT, WPARAM},
+        ntdef::NULL,
+        windef::{HBRUSH, HCURSOR, HDC, HICON, HWND, POINT, RECT},
     },
     um::{
-        libloaderapi::{FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryA},
-        profileapi::*,
+        imm::{HIMC, ImmGetContext, ImmReleaseContext},
+        libloaderapi::{GetModuleHandleW, GetProcAddress},
+        profileapi::{QueryPerformanceCounter, QueryPerformanceFrequency},
+        shellapi::{DragAcceptFiles, DragQueryFileW, HDROP},
         shellscalingapi::*,
         wingdi::*,
         winuser::*,
     },
 };
+
+// IME composition string flags
+/// Composition String
+const GCS_COMPSTR: DWORD = 0x0008;
+/// Result String
+const GCS_CURSORPOS: DWORD = 0x0080;
+const GCS_DELTASTART: DWORD = 0x0100;
+const GCS_RESULTSTR: DWORD = 0x0800;
+
+// IME message constants
+const WM_IME_SETCONTEXT: UINT = 0x0281;
+const WM_IME_NOTIFY: UINT = 0x0282;
+const WM_IME_CHAR: UINT = 0x0286;
+const WM_IME_STARTCOMPOSITION: UINT = 0x010D;
+const WM_IME_ENDCOMPOSITION: UINT = 0x010E;
+const WM_IME_COMPOSITION: UINT = 0x010F;
+const WM_INPUTLANGCHANGE: UINT = 0x0051;
+const WM_INPUTLANGCHANGEREQUEST: UINT = 0x0050;
+
+// Window focus messages
+const WM_SETFOCUS: UINT = 0x0007;
+const WM_KILLFOCUS: UINT = 0x0008;
+
+/// Global flag tracking whether IME has been explicitly disabled by the user.
+/// This is controlled via `show_keyboard(bool)` API calls.
+use std::sync::atomic::AtomicBool;
+static IME_USER_DISABLED: AtomicBool = AtomicBool::new(false);
+
+// IME composition form constants
+const CFS_POINT: DWORD = 0x0002;
+const CFS_CANDIDATEPOS: DWORD = 0x0040;
+
+// ImmAssociateContextEx flags
+const IACE_DEFAULT: DWORD = 0x0010;
+
+// Offset for candidate window below composition position
+const CANDIDATE_WINDOW_Y_OFFSET: i32 = 5;
+
+const WHEEL_DELTA: f32 = 120.0;
+
+// COMPOSITIONFORM structure
+#[repr(C)]
+#[allow(non_snake_case)]
+struct COMPOSITIONFORM {
+    dwStyle: DWORD,
+    ptCurrentPos: POINT,
+    rcArea: RECT,
+}
+
+// CANDIDATEFORM structure
+#[repr(C)]
+#[allow(non_snake_case)]
+struct CANDIDATEFORM {
+    dwIndex: DWORD,
+    dwStyle: DWORD,
+    ptCurrentPos: POINT,
+    rcArea: RECT,
+}
+
+// Link to imm32.dll for IME support
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmGetCompositionStringW(himc: HIMC, index: DWORD, buf: *mut std::ffi::c_void, len: DWORD) -> i32;
+    fn ImmAssociateContextEx(hwnd: HWND, himc: HIMC, flags: DWORD) -> i32;
+    fn ImmAssociateContext(hwnd: HWND, himc: HIMC) -> HIMC;
+    fn ImmCreateContext() -> HIMC;
+    fn ImmSetCompositionWindow(himc: HIMC, lpCompForm: *const COMPOSITIONFORM) -> i32;
+    fn ImmSetCandidateWindow(himc: HIMC, lpCandidate: *const CANDIDATEFORM) -> i32;
+    fn ImmGetOpenStatus(himc: HIMC) -> i32;
+    fn ImmSetOpenStatus(himc: HIMC, fOpen: i32) -> i32;
+}
+
+// IME Association flags
+const IACE_CHILDREN: DWORD = 0x0001;
 
 mod clipboard;
 mod keycodes;
@@ -32,18 +108,17 @@ mod wgl;
 
 use libopengl32::LibOpengl32;
 
-const WHEEL_DELTA: f32 = 120.0;
-
-pub(crate) struct Display {
+pub(crate) struct WindowsDisplay {
     fullscreen: bool,
+    windowed_rect: Option<RECT>,
     dpi_aware: bool,
     window_resizable: bool,
     cursor_grabbed: bool,
     iconified: bool,
-    display_data: NativeDisplayData,
     content_scale: f32,
     window_scale: f32,
     mouse_scale: f32,
+    show_cursor: bool,
     user_cursor: bool,
     cursor: HCURSOR,
     libopengl32: LibOpengl32,
@@ -51,33 +126,77 @@ pub(crate) struct Display {
     msg_dc: HDC,
     wnd: HWND,
     dc: HDC,
+    event_handler: Option<Box<dyn EventHandler>>,
+    modal_resizing_timer: usize,
+    update_requested: bool,
+    ime_position: Option<(i32, i32)>,
 }
 
-impl crate::native::NativeDisplay for Display {
-    fn screen_size(&self) -> (f32, f32) {
-        (
-            self.display_data.screen_width as _,
-            self.display_data.screen_height as _,
-        )
+impl WindowsDisplay {
+    fn set_cursor_grab(&mut self, grab: bool) {
+        self.cursor_grabbed = grab;
+        unsafe {
+            if grab {
+                update_clip_rect(self.wnd);
+            } else {
+                ClipCursor(NULL as _);
+            }
+        }
     }
-    fn dpi_scale(&self) -> f32 {
-        self.content_scale
+    fn show_mouse(&mut self, shown: bool) {
+        if self.show_cursor != shown {
+            self.show_cursor = shown;
+            unsafe { ShowCursor(shown.into()) };
+        }
     }
-    fn high_dpi(&self) -> bool {
-        self.content_scale != 1.
-    }
-    fn order_quit(&mut self) {
-        self.display_data.quit_ordered = true;
-    }
-    fn request_quit(&mut self) {
-        self.display_data.quit_requested = true;
-    }
-    fn cancel_quit(&mut self) {
-        self.display_data.quit_requested = false;
-    }
+    /// Set IME candidate window position in client coordinates
+    fn set_ime_position(&mut self, x: i32, y: i32) {
+        // Save user-set position for use in WM_IME_STARTCOMPOSITION
+        self.ime_position = Some((x, y));
+        
+        unsafe {
+            let himc = ImmGetContext(self.wnd);
+            if himc.is_null() {
+                return;
+            }
 
-    fn set_cursor_grab(&mut self, _grab: bool) {}
-    fn show_mouse(&mut self, _shown: bool) {}
+            // Set composition window position (where the composing text appears)
+            let comp_form = COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: POINT { x, y },
+                rcArea: std::mem::zeroed(),
+            };
+            ImmSetCompositionWindow(himc, &comp_form);
+
+            // Set candidate window position (the popup with character choices)
+            let cand_form = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_CANDIDATEPOS,
+                ptCurrentPos: POINT { x: x, y: y + CANDIDATE_WINDOW_Y_OFFSET },
+                rcArea: std::mem::zeroed(),
+            };
+            ImmSetCandidateWindow(himc, &cand_form);
+
+            ImmReleaseContext(self.wnd, himc);
+        }
+    }
+    
+    /// Enable or disable IME for the window.
+    /// When disabled, the IME will not process keyboard input, useful for game controls.
+    fn set_ime_enabled(&mut self, enabled: bool) {
+        unsafe {
+            if enabled {
+                IME_USER_DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+                // Re-associate IME context with the window
+                ImmAssociateContextEx(self.wnd, std::ptr::null_mut(), IACE_DEFAULT);
+            } else {
+                IME_USER_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Disassociate IME context from the window
+                ImmAssociateContextEx(self.wnd, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+    
     fn set_mouse_cursor(&mut self, cursor_icon: CursorIcon) {
         let cursor_name = match cursor_icon {
             CursorIcon::Default => IDC_ARROW,
@@ -98,6 +217,7 @@ impl crate::native::NativeDisplay for Display {
 
         self.user_cursor = cursor_icon != CursorIcon::Default;
     }
+    
     fn set_window_size(&mut self, new_width: u32, new_height: u32) {
         let mut x = 0;
         let mut y = 0;
@@ -140,53 +260,92 @@ impl crate::native::NativeDisplay for Display {
             )
         };
     }
+    /// Set the window position in screen coordinates.
+    fn set_window_position(&mut self, new_x: u32, new_y: u32) {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(self.wnd, &mut rect as *mut _ as _) } != 0 {
+            unsafe {
+                SetWindowPos(
+                    self.wnd,
+                    HWND_TOP,
+                    new_x as i32,
+                    new_y as i32,
+                    0,
+                    0,
+                    SWP_NOSIZE,
+                )
+            };
+        }
+    }
+
     fn set_fullscreen(&mut self, fullscreen: bool) {
         if fullscreen == self.fullscreen {
             return;
         }
 
         unsafe {
-            let win_style = get_win_style(fullscreen, !fullscreen);
-            let (z_order, w, h) = if fullscreen {
-                (
-                    HWND_TOP,
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
-                )
-            } else {
-                (ptr::null_mut(), 973, 608)
-            };
-
-            SetWindowLongPtrA(self.wnd, GWL_STYLE, win_style as _);
-            SetWindowPos(
-                self.wnd,
-                z_order,
-                0,
-                0,
-                w,
-                h,
-                SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
-            );
+            if fullscreen {
+                let mut rect: RECT = std::mem::zeroed();
+                if GetWindowRect(self.wnd, &mut rect as *mut _ as _) != 0 {
+                    self.windowed_rect = Some(rect);
+                }
+            }
 
             self.fullscreen = fullscreen;
+            let win_style: DWORD = get_win_style(self.fullscreen, self.window_resizable);
+
+            #[cfg(target_pointer_width = "64")]
+            SetWindowLongPtrA(self.wnd, GWL_STYLE, win_style as _);
+            #[cfg(target_pointer_width = "32")]
+            SetWindowLong(self.wnd, GWL_STYLE, win_style as _);
+
+            if self.fullscreen {
+                SetWindowPos(
+                    self.wnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
+                );
+            } else if let Some(rect) = self.windowed_rect {
+                SetWindowPos(
+                    self.wnd,
+                    std::ptr::null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
+                );
+            } else {
+                let (w, h) = {
+                    let d = crate::native_display().lock().unwrap();
+                    (d.screen_width, d.screen_height)
+                };
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let win_style_ex: DWORD = GetWindowLongA(self.wnd, GWL_EXSTYLE) as _;
+                AdjustWindowRectEx(&mut rect as *mut _ as _, win_style, false as _, win_style_ex);
+                SetWindowPos(
+                    self.wnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
+                );
+            }
+
             ShowWindow(self.wnd, SW_SHOW);
         }
     }
-    fn clipboard_get(&mut self) -> Option<String> {
-        unsafe { clipboard::get_clipboard_text() }
-    }
-    fn clipboard_set(&mut self, data: &str) {
-        unsafe { clipboard::set_clipboard_text(data) }
-    }
-    fn as_any(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-}
-
-struct WindowPayload {
-    event_handler: Box<dyn EventHandler>,
-    context: GraphicsContext,
-    display: Display,
 }
 
 fn get_win_style(is_fullscreen: bool, is_resizable: bool) -> DWORD {
@@ -232,7 +391,7 @@ unsafe fn update_clip_rect(hwnd: HWND) {
     ClipCursor(&mut rect as *mut _ as _);
 }
 
-unsafe fn screen_to_client(hwnd: HWND, x: i32, y: i32) -> (f32, f32) {
+unsafe fn convert_to_absolute(hwnd: HWND, x: i32, y: i32) -> (f32, f32) {
     let mut rect: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rect as *mut _ as _);
     let mut upper_left = POINT {
@@ -265,6 +424,7 @@ fn get_qpc_frequency_inverse() -> f64 {
     FREQ_INV.store(f64::to_bits(freq_inv), Relaxed);
     freq_inv
 }
+
 pub fn get_uptime() -> f64 {
     let mut counter_i64: i64 = 0;
     unsafe {
@@ -272,6 +432,7 @@ pub fn get_uptime() -> f64 {
     }
     counter_i64 as f64 * get_qpc_frequency_inverse()
 }
+
 unsafe fn key_mods() -> KeyMods {
     let mut mods = KeyMods::default();
 
@@ -297,30 +458,43 @@ unsafe extern "system" fn win32_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let display_ptr = GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    let display_ptr: isize;
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        display_ptr = GetWindowLongPtrA(hwnd, GWLP_USERDATA)
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        display_ptr = GetWindowLong(hwnd, GWLP_USERDATA)
+    }
+
     if display_ptr == 0 {
         return DefWindowProcW(hwnd, umsg, wparam, lparam);
     }
-    let &mut WindowPayload {
-        ref mut display,
-        ref mut context,
-        ref mut event_handler,
-    } = &mut *(display_ptr as *mut WindowPayload);
+    let payload = &mut *(display_ptr as *mut WindowsDisplay);
+    let event_handler = payload.event_handler.as_mut().unwrap();
 
     match umsg {
         WM_CLOSE => {
+            let mut d = crate::native_display().lock().unwrap();
             // only give user a chance to intervene when sapp_quit() wasn't already called
-            if !display.display_data.quit_ordered {
+            if !d.quit_ordered {
                 // if window should be closed and event handling is enabled, give user code
                 // a change to intervene via sapp_cancel_quit()
-                display.display_data.quit_requested = true;
-                event_handler.quit_requested_event(context.with_display(display));
+                d.quit_requested = true;
+                drop(d);
+                // the prevent event may require access to native_display
+                event_handler.quit_requested_event();
+                // Re-acquire native_display
+                d = crate::native_display().lock().unwrap();
                 // if user code hasn't intervened, quit the app
-                if display.display_data.quit_requested {
-                    display.display_data.quit_ordered = true;
+                if d.quit_requested {
+                    d.quit_ordered = true;
                 }
             }
-            if display.display_data.quit_ordered {
+            if d.quit_ordered {
                 PostQuitMessage(0);
             }
             return 0;
@@ -328,7 +502,7 @@ unsafe extern "system" fn win32_wndproc(
         WM_SYSCOMMAND => {
             match wparam & 0xFFF0 {
                 SC_SCREENSAVE | SC_MONITORPOWER => {
-                    if display.fullscreen {
+                    if payload.fullscreen {
                         // disable screen saver and blanking in fullscreen mode
                         return 0;
                     }
@@ -344,17 +518,17 @@ unsafe extern "system" fn win32_wndproc(
             return 1;
         }
         WM_SIZE => {
-            if display.cursor_grabbed {
+            if payload.cursor_grabbed {
                 update_clip_rect(hwnd);
             }
 
             let iconified = wparam == SIZE_MINIMIZED;
-            if iconified != display.iconified {
-                display.iconified = iconified;
+            if iconified != payload.iconified {
+                payload.iconified = iconified;
                 if iconified {
-                    event_handler.window_minimized_event(context.with_display(display));
+                    event_handler.window_minimized_event();
                 } else {
-                    event_handler.window_restored_event(context.with_display(display));
+                    event_handler.window_restored_event();
                 }
             }
         }
@@ -366,7 +540,7 @@ unsafe extern "system" fn win32_wndproc(
                 pointer_id,
                 &mut entries_count,
                 &mut pointers_count,
-                null_mut(),
+                std::ptr::null_mut(),
             ) == 0
             {
                 return 0;
@@ -383,11 +557,11 @@ unsafe extern "system" fn win32_wndproc(
                 return 0;
             }
             pointer_infos.set_len(pointer_info_count);
-
+            let qpc_freq_inv = get_qpc_frequency_inverse();
             for pointer_info in pointer_infos.iter().rev() {
                 match pointer_info.pointerType {
                     PT_TOUCH => {
-                        let (x, y) = screen_to_client(
+                        let (x, y) = convert_to_absolute(
                             hwnd,
                             pointer_info.ptPixelLocationRaw.x,
                             pointer_info.ptPixelLocationRaw.y,
@@ -398,20 +572,22 @@ unsafe extern "system" fn win32_wndproc(
                             POINTER_FLAG_DOWN => TouchPhase::Started,
                             x => panic!("Unsupported touch phase: 0x{:x}", x),
                         };
-                        let time =
-                            (pointer_info.PerformanceCount as f64) * get_qpc_frequency_inverse();
+                        let time = if pointer_info.PerformanceCount != 0 {
+                            (pointer_info.PerformanceCount as f64) * qpc_freq_inv
+                        } else {
+                            get_uptime()
+                        };
 
                         event_handler.touch_event(
-                            context.with_display(display),
                             phase,
                             pointer_info.pointerId as _,
-                            x * display.mouse_scale,
-                            y * display.mouse_scale,
-                            time as _,
+                            x * payload.mouse_scale,
+                            y * payload.mouse_scale,
+                            time,
                         );
                     }
                     PT_MOUSE => {
-                        let (x, y) = screen_to_client(
+                        let (x, y) = convert_to_absolute(
                             hwnd,
                             pointer_info.ptPixelLocationRaw.x,
                             pointer_info.ptPixelLocationRaw.y,
@@ -419,57 +595,50 @@ unsafe extern "system" fn win32_wndproc(
                         match pointer_info.ButtonChangeType {
                             POINTER_CHANGE_FIRSTBUTTON_DOWN => {
                                 event_handler.mouse_button_down_event(
-                                    context.with_display(display),
                                     MouseButton::Left,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_FIRSTBUTTON_UP => {
                                 event_handler.mouse_button_up_event(
-                                    context.with_display(display),
                                     MouseButton::Left,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_SECONDBUTTON_DOWN => {
                                 event_handler.mouse_button_down_event(
-                                    context.with_display(display),
                                     MouseButton::Right,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_SECONDBUTTON_UP => {
                                 event_handler.mouse_button_up_event(
-                                    context.with_display(display),
                                     MouseButton::Right,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_THIRDBUTTON_DOWN => {
                                 event_handler.mouse_button_down_event(
-                                    context.with_display(display),
                                     MouseButton::Middle,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_THIRDBUTTON_UP => {
                                 event_handler.mouse_button_up_event(
-                                    context.with_display(display),
                                     MouseButton::Middle,
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             POINTER_CHANGE_NONE => {
                                 event_handler.mouse_motion_event(
-                                    context.with_display(display),
-                                    x * display.mouse_scale,
-                                    y * display.mouse_scale,
+                                    x * payload.mouse_scale,
+                                    y * payload.mouse_scale,
                                 );
                             }
                             _ => {}
@@ -481,16 +650,16 @@ unsafe extern "system" fn win32_wndproc(
             SkipPointerFrameMessages(pointer_id);
         }
         WM_SETCURSOR => {
-            if display.user_cursor {
-                if LOWORD(lparam as _) == HTCLIENT as _ {
-                    SetCursor(display.cursor);
-                    return 1;
-                }
+            if payload.user_cursor && LOWORD(lparam as _) == HTCLIENT as _ {
+                SetCursor(payload.cursor);
+                return 1;
             }
         }
-        WM_MOVE if display.cursor_grabbed => {
+
+        WM_MOVE if payload.cursor_grabbed => {
             update_clip_rect(hwnd);
         }
+
         WM_INPUT => {
             let mut data: RAWINPUT = std::mem::zeroed();
             let mut size = std::mem::size_of::<RAWINPUT>();
@@ -505,18 +674,22 @@ unsafe extern "system" fn win32_wndproc(
                 panic!("failed to retrieve raw input data");
             }
 
-            let mut dx = data.data.mouse().lLastX as f32 * display.mouse_scale;
-            let mut dy = data.data.mouse().lLastY as f32 * display.mouse_scale;
+            let mouse_scale = payload.mouse_scale;
+            let mut dx = data.data.mouse().lLastX as f32 * mouse_scale;
+            let mut dy = data.data.mouse().lLastY as f32 * mouse_scale;
+
             // convert from normalised absolute coordinates
             if (data.data.mouse().usFlags & MOUSE_MOVE_ABSOLUTE) == MOUSE_MOVE_ABSOLUTE {
-                let (width, height) = context.screen_size();
+                let (width, height) = {
+                    let d = crate::native_display().lock().unwrap();
+                    (d.screen_width as f32, d.screen_height as f32)
+                };
+
                 dx = dx / 65535.0 * width;
                 dy = dy / 65535.0 * height;
             }
 
-            event_handler.raw_mouse_motion(context.with_display(display), dx as f32, dy as f32);
-
-            update_clip_rect(hwnd);
+            event_handler.raw_mouse_motion(dx, dy);
         }
 
         WM_MOUSELEAVE => {
@@ -527,46 +700,260 @@ unsafe extern "system" fn win32_wndproc(
             //     sapp_mousebutton_SAPP_MOUSEBUTTON_INVALID,
             // );
         }
+
         WM_MOUSEHWHEEL => {
-            let delta = (HIWORD(wparam as _) as i16) as f32;
-            event_handler.mouse_wheel_event(
-                context.with_display(display),
-                delta / WHEEL_DELTA,
-                0.0,
-            );
+            event_handler.mouse_wheel_event((HIWORD(wparam as _) as i16) as f32 / WHEEL_DELTA, 0.0);
         }
         WM_MOUSEWHEEL => {
-            let delta = (HIWORD(wparam as _) as i16) as f32;
-            event_handler.mouse_wheel_event(
-                context.with_display(display),
-                0.0,
-                delta / WHEEL_DELTA,
-            );
+            event_handler.mouse_wheel_event(0.0, (HIWORD(wparam as _) as i16) as f32 / WHEEL_DELTA);
         }
         WM_CHAR => {
             let chr = wparam as u32;
             let repeat = !!(lparam & 0x40000000) != 0;
             let mods = key_mods();
             if chr > 0 {
-                if let Some(chr) = std::char::from_u32(chr as u32) {
-                    event_handler.char_event(context.with_display(display), chr, mods, repeat);
+                if let Some(chr) = char::from_u32(chr) {
+                    event_handler.char_event(chr, mods, repeat);
                 }
             }
+            return 0;
+        }
+        // IME message handling:
+        // We manually extract the result string from WM_IME_COMPOSITION
+        // instead of relying on WM_IME_CHAR to avoid duplicate characters.
+        WM_IME_CHAR => {
+            // Already handled in WM_IME_COMPOSITION; ignore to prevent duplicates
+            return 0;
+        }
+        WM_IME_COMPOSITION => {
+            let flags = lparam as u32;
+            let himc = ImmGetContext(hwnd);
+            
+            if !himc.is_null() {
+                let mut should_notify_end = false;
+                
+                // Composition String
+                if (flags & GCS_COMPSTR) != 0 || (flags & GCS_CURSORPOS) != 0 {
+                    let compstr_len = ImmGetCompositionStringW(himc, GCS_COMPSTR, std::ptr::null_mut(), 0);
+                    if compstr_len > 0 {
+                        let cursor_pos_len = ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0);
+                        let mut buffer: Vec<u16> = vec![0; (compstr_len as usize / 2) + 1];
+                        ImmGetCompositionStringW(himc, GCS_COMPSTR, buffer.as_mut_ptr() as *mut _, compstr_len as u32);
+                        let char_count = compstr_len as usize / 2;
+                        let preedit_str = String::from_utf16_lossy(&buffer[..char_count]);
+                        
+                        event_handler.on_ime_preedit(&preedit_str, cursor_pos_len as usize);
+                    } else {
+                        should_notify_end = true;
+                    }
+                }
+                
+                // Result String
+                if (flags & GCS_RESULTSTR) != 0 {
+                    let len = ImmGetCompositionStringW(himc, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+                    if len > 0 {
+                        let mut buffer: Vec<u16> = vec![0; (len as usize / 2) + 1];
+                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, buffer.as_mut_ptr() as *mut _, len as u32);
+                        let char_count = len as usize / 2;
+                        let result_str = String::from_utf16_lossy(&buffer[..char_count]);
+                        event_handler.on_ime_commit(Some(&result_str));
+                        should_notify_end = false;
+                    } else {
+                        should_notify_end = true;
+                    }
+                }
+                
+                if should_notify_end {
+                    event_handler.on_ime_preedit("", 0);
+                    event_handler.on_ime_commit(None);
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            
+            return 0;
+        }
+        WM_IME_SETCONTEXT => {
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
+            // return 0;
+            // let user_disabled = IME_USER_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
+            // if user_disabled {
+            //     return 0;
+            // } else {
+            //     return 1;
+            // }
+        }
+        WM_IME_STARTCOMPOSITION => {
+            // Set candidate window position when IME starts composition
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_null() {
+                // Use user-set position if available, otherwise fall back to caret position
+                let pt = if let Some((x, y)) = payload.ime_position {
+                    POINT { x, y }
+                } else {
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCaretPos(&mut pt);
+                    pt
+                };
+                
+                let comp_form = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: pt,
+                    rcArea: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                };
+                ImmSetCompositionWindow(himc, &comp_form);
+                
+                // Set candidate window position (most IMEs only use index 0)
+                let cand_form = CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_CANDIDATEPOS,
+                    ptCurrentPos: POINT { x: pt.x, y: pt.y + CANDIDATE_WINDOW_Y_OFFSET },
+                    rcArea: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+                };
+                ImmSetCandidateWindow(himc, &cand_form);
+                
+                ImmReleaseContext(hwnd, himc);
+            }
+            return 0;
+        }
+        WM_IME_ENDCOMPOSITION => {
+            event_handler.on_ime_preedit("", 0);
+            return 0;
+        }
+        WM_IME_NOTIFY => {
+            const IMN_SETOPENSTATUS: WPARAM = 0x0008;
+            
+            // Re-enable IME if it was unexpectedly closed (unless user disabled it)
+            if wparam == IMN_SETOPENSTATUS {
+                let himc = ImmGetContext(hwnd);
+                if !himc.is_null() {
+                    let open_status = ImmGetOpenStatus(himc);
+                    let user_disabled = IME_USER_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
+                    if open_status == 0 && !user_disabled {
+                        ImmSetOpenStatus(himc, 1);
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+            
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
+        }
+        WM_INPUTLANGCHANGEREQUEST | WM_INPUTLANGCHANGE => {
+            event_handler.on_ime_commit(None);
+            
+            // Pass input language change messages to default handler
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let keycode = HIWORD(lparam as _) as u32 & 0x1FF;
-            let keycode = keycodes::translate_keycode(keycode);
+            let keycode_raw = HIWORD(lparam as _) as u32 & 0x1FF;
+            let keycode = keycodes::translate_keycode(keycode_raw);
             let mods = key_mods();
             let repeat = !!(lparam & 0x40000000) != 0;
-            event_handler.key_down_event(context.with_display(display), keycode, mods, repeat);
+            event_handler.key_down_event(keycode, mods, repeat);
+            // Pass to DefWindowProc for IME to work properly
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
         }
         WM_KEYUP | WM_SYSKEYUP => {
             let keycode = HIWORD(lparam as _) as u32 & 0x1FF;
             let keycode = keycodes::translate_keycode(keycode);
             let mods = key_mods();
-            event_handler.key_up_event(context.with_display(display), keycode, mods);
+            event_handler.key_up_event(keycode, mods);
+            // IMPORTANT: Pass to DefWindowProc for IME to work properly
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
         }
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            SetTimer(
+                hwnd,
+                &mut payload.modal_resizing_timer as *mut _ as usize,
+                10,
+                None,
+            );
+        }
+        WM_TIMER => {
+            if wparam == &mut payload.modal_resizing_timer as *mut _ as usize {
+                if payload.update_dimensions(hwnd) {
+                    let d = crate::native_display().lock().unwrap();
+                    let width = d.screen_width as f32;
+                    let height = d.screen_height as f32;
+                    drop(d);
+                    payload
+                        .event_handler
+                        .as_mut()
+                        .unwrap()
+                        .resize_event(width, height);
+                }
 
+                payload.event_handler.as_mut().unwrap().update();
+                payload.event_handler.as_mut().unwrap().draw();
+
+                SwapBuffers(payload.dc);
+            }
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            KillTimer(hwnd, &mut payload.modal_resizing_timer as *mut _ as usize);
+        }
+        WM_DROPFILES => {
+            let hdrop = wparam as HDROP;
+            let mut path = core::mem::MaybeUninit::<[u16; MAX_PATH]>::uninit();
+            let num_drops = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+
+            let mut d = crate::native_display().lock().unwrap();
+            d.dropped_files = Default::default();
+            for i in 0..num_drops {
+                let path_ptr = path.as_mut_ptr() as *mut u16;
+                let path_len = DragQueryFileW(hdrop, i, path_ptr, MAX_PATH as u32) as usize;
+                if path_len > 0 {
+                    // SAFETY: `DragQueryFileW` initializes `path_ptr` up to `path_len`
+                    // elements before use, and we only access the initialized portion.
+                    let path = unsafe {
+                        let path = path.assume_init();
+                        PathBuf::from(OsString::from_wide(&path[0..path_len]))
+                    };
+                    d.dropped_files.bytes.push(std::fs::read(&path).unwrap());
+                    d.dropped_files.paths.push(path);
+                }
+            }
+        }
+        WM_ACTIVATE => {
+            if LOWORD(wparam as _) == WA_ACTIVE || LOWORD(wparam as _) == WA_CLICKACTIVE {
+                event_handler.window_restored_event();
+            } else {
+                event_handler.window_minimized_event();
+            }
+        }
+        WM_SETFOCUS => {
+            let user_disabled = IME_USER_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
+            
+            // Ensure IME context is available when window gains focus
+            if !user_disabled {
+                let himc = ImmGetContext(hwnd);
+                
+                if himc.is_null() {
+                    // Create new IME context if none exists
+                    let new_himc = ImmCreateContext();
+                    if !new_himc.is_null() {
+                        let prev_himc = ImmAssociateContext(hwnd, new_himc);
+                        if ImmSetOpenStatus(new_himc, 1) == 0 && prev_himc.is_null() {
+                            // If SetOpenStatus fails and no previous context, release the new one
+                            ImmReleaseContext(hwnd, new_himc);
+                        }
+                    }
+                } else {
+                    // Ensure IME is open
+                    let open_status = ImmGetOpenStatus(himc);
+                    if open_status == 0 {
+                        ImmSetOpenStatus(himc, 1);
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+            
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
+        }
+        WM_KILLFOCUS => {
+            event_handler.on_ime_commit(None);
+            
+            return DefWindowProcW(hwnd, umsg, wparam, lparam);
+        }
         _ => {}
     }
 
@@ -603,7 +990,7 @@ unsafe fn create_win_icon_from_image(width: u32, height: u32, colors: &[u8]) -> 
     if color.is_null() {
         return None;
     }
-    assert!(target.is_null() == false);
+    assert!(!target.is_null());
 
     let mask = CreateBitmap(width as _, height as _, 1, 1, std::ptr::null());
     if mask.is_null() {
@@ -665,15 +1052,16 @@ unsafe fn create_window(
     resizable: bool,
     width: i32,
     height: i32,
-    headless: bool,
 ) -> (HWND, HDC) {
     let mut wndclassw: WNDCLASSW = std::mem::zeroed();
 
+    // CS_OWNDC is required for OpenGL
     wndclassw.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     wndclassw.lpfnWndProc = Some(win32_wndproc);
     wndclassw.hInstance = GetModuleHandleW(NULL as _);
     wndclassw.hCursor = LoadCursorW(NULL as _, IDC_ARROW);
     wndclassw.hIcon = LoadIconW(NULL as _, IDI_WINLOGO);
+    wndclassw.hbrBackground = GetStockObject(BLACK_BRUSH as i32) as HBRUSH;
     let class_name = "MINIQUADAPP\0".encode_utf16().collect::<Vec<u16>>();
     wndclassw.lpszClassName = class_name.as_ptr() as _;
     wndclassw.cbWndExtra = std::mem::size_of::<*mut std::ffi::c_void>() as i32;
@@ -730,18 +1118,30 @@ unsafe fn create_window(
         NULL as _,                   // lparam
     );
     EnableMouseInPointer(1);
-    assert!(hwnd.is_null() == false);
-    if !headless {
-        ShowWindow(hwnd, SW_SHOW);
-    }
+    assert!(!hwnd.is_null());
+
+    // NOTE: Do not call ShowWindow here!
+    // Must show window AFTER SetPixelFormat and wglCreateContext
+    // Otherwise IME will not work correctly.
     let dc = GetDC(hwnd);
-    assert!(dc.is_null() == false);
+    assert!(!dc.is_null());
+
+    DragAcceptFiles(hwnd, TRUE);
 
     (hwnd, dc)
 }
 
 unsafe fn create_msg_window() -> (HWND, HDC) {
-    let class_name = "MINIQUADAPP\0".encode_utf16().collect::<Vec<u16>>();
+    // Use a separate window class to avoid interfering with main window's IME
+    let class_name = "MINIQUADMSGWND\0".encode_utf16().collect::<Vec<u16>>();
+    
+    let mut wndclassw: WNDCLASSW = std::mem::zeroed();
+    wndclassw.style = 0;
+    wndclassw.lpfnWndProc = Some(DefWindowProcW);
+    wndclassw.hInstance = GetModuleHandleW(NULL as _);
+    wndclassw.lpszClassName = class_name.as_ptr() as _;
+    RegisterClassW(&wndclassw);
+    
     let window_name = "miniquad message window\0"
         .encode_utf16()
         .collect::<Vec<u16>>();
@@ -760,10 +1160,13 @@ unsafe fn create_msg_window() -> (HWND, HDC) {
         NULL,
     );
     assert!(
-        msg_hwnd.is_null() == false,
+        !msg_hwnd.is_null(),
         "Win32: failed to create helper window!"
     );
-
+    
+    // Disable IME for message window to avoid interfering with main window
+    ImmAssociateContextEx(msg_hwnd, std::ptr::null_mut(), IACE_CHILDREN);
+    
     ShowWindow(msg_hwnd, SW_HIDE);
     let mut msg = std::mem::zeroed();
     while PeekMessageW(&mut msg as _, msg_hwnd, 0, 0, PM_REMOVE) != 0 {
@@ -772,14 +1175,14 @@ unsafe fn create_msg_window() -> (HWND, HDC) {
     }
     let msg_dc = GetDC(msg_hwnd);
     assert!(
-        msg_dc.is_null() == false,
+        !msg_dc.is_null(),
         "Win32: failed to obtain helper window DC!"
     );
 
     (msg_hwnd, msg_dc)
 }
 
-impl Display {
+impl WindowsDisplay {
     unsafe fn get_proc_address(&mut self, proc: &str) -> Option<unsafe extern "C" fn() -> ()> {
         let proc = std::ffi::CString::new(proc).unwrap();
         let mut proc_ptr = (self.libopengl32.wglGetProcAddress)(proc.as_ptr());
@@ -787,105 +1190,79 @@ impl Display {
             proc_ptr = GetProcAddress(self.libopengl32.module.0, proc.as_ptr());
         }
         if proc_ptr.is_null() {
-            println!("Load GL func {:?} failed.", proc);
+            eprintln!("Load GL func {:?} failed.", proc);
             return None;
         }
-        Some(std::mem::transmute(proc_ptr))
+        Some(std::mem::transmute::<
+            *mut winapi::shared::minwindef::__some_function,
+            unsafe extern "C" fn(),
+        >(proc_ptr))
     }
 
     /// updates current window and framebuffer size from the window's client rect,
-    /// returns true if size has changed
+    /// and window position from the window's rect.
+    /// returns true if size or position has changed
     unsafe fn update_dimensions(&mut self, hwnd: HWND) -> bool {
+        let mut d = crate::native_display().lock().unwrap();
         let mut rect: RECT = std::mem::zeroed();
 
-        if GetClientRect(hwnd, &mut rect as *mut _ as _) != 0 {
-            let window_width = ((rect.right - rect.left) as f32 / self.window_scale) as i32;
-            let window_height = ((rect.bottom - rect.top) as f32 / self.window_scale) as i32;
-            let fb_width = (window_width as f32 * self.content_scale) as i32;
-            let fb_height = (window_height as f32 * self.content_scale) as i32;
-            if fb_width != self.display_data.screen_width
-                || fb_height != self.display_data.screen_height
-            {
-                // prevent a framebuffer size of 0 when window is minimized
-                self.display_data.screen_width = fb_width.max(1);
-                self.display_data.screen_height = fb_height.max(1);
-                return true;
+        // Get the outer rectangle of the window in screen coordinates
+        if GetWindowRect(hwnd, &mut rect as *mut _ as _) != 0 {
+            // Get the client area rectangle in client coordinates
+            let mut client_rect: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut client_rect as *mut _ as _) != 0 {
+                // Calculate window width and height based on the client area
+                let window_width =
+                    ((client_rect.right - client_rect.left) as f32 / self.window_scale) as i32;
+                let window_height =
+                    ((client_rect.bottom - client_rect.top) as f32 / self.window_scale) as i32;
+
+                // Prevent a framebuffer size of 0 when the window is minimized
+                let fb_width = ((window_width as f32 * self.content_scale) as i32).max(1);
+                let fb_height = ((window_height as f32 * self.content_scale) as i32).max(1);
+
+                // Check for size changes
+                if fb_width != d.screen_width || fb_height != d.screen_height {
+                    d.screen_width = fb_width;
+                    d.screen_height = fb_height;
+                    return true;
+                }
+
+                // Check for position changes
+                if (rect.left as u32, rect.top as u32) != d.screen_position {
+                    d.screen_position = (rect.left as u32, rect.top as u32);
+                    return true;
+                }
+            } else {
+                // Handle error or default case
+                d.screen_width = 1;
+                d.screen_height = 1;
             }
         } else {
-            self.display_data.screen_width = 1;
-            self.display_data.screen_height = 1;
+            // Handle error or default case
+            d.screen_position = (0, 0);
         }
-        return false;
+
+        false
     }
 
     unsafe fn init_dpi(&mut self, high_dpi: bool) {
-        unsafe fn get_proc_address<T>(lib: HINSTANCE, proc: &[u8]) -> Option<T> {
-            let proc = GetProcAddress(lib, proc.as_ptr() as *const _);
-
-            if proc.is_null() {
-                return None;
-            }
-            return Some(std::mem::transmute_copy(&proc));
-        }
-
-        let user32 = LoadLibraryA(b"user32.dll\0".as_ptr() as *const _);
-
-        let mut setprocessdpiaware: Option<extern "system" fn() -> bool> = None;
-        if user32.is_null() == false {
-            setprocessdpiaware = get_proc_address(user32, b"SetProcessDPIAware\0");
-        }
-
-        let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr() as *const _);
-
-        let mut setprocessdpiawareness: Option<
-            extern "system" fn(_: PROCESS_DPI_AWARENESS) -> HRESULT,
-        > = None;
-        let mut getdpiformonitor: Option<
-            extern "system" fn(
-                _: HMONITOR,
-                _: MONITOR_DPI_TYPE,
-                _: *mut UINT,
-                _: *mut UINT,
-            ) -> HRESULT,
-        > = None;
-
-        if shcore.is_null() == false {
-            setprocessdpiawareness = get_proc_address(shcore, b"SetProcessDpiAwareness\0");
-            getdpiformonitor = get_proc_address(shcore, b"GetDpiForMonitor\0");
-        }
-
-        if let Some(setprocessdpiawareness) = setprocessdpiawareness {
-            // if the app didn't request HighDPI rendering, let Windows do the upscaling
-            let mut process_dpi_awareness = PROCESS_SYSTEM_DPI_AWARE;
-            self.dpi_aware = true;
-            if !high_dpi {
-                process_dpi_awareness = PROCESS_DPI_UNAWARE;
-                self.dpi_aware = false;
-            }
-            setprocessdpiawareness(process_dpi_awareness);
-        } else if let Some(setprocessdpiaware) = setprocessdpiaware {
-            setprocessdpiaware();
-            self.dpi_aware = true;
-        }
+        self.dpi_aware = high_dpi;
         // get dpi scale factor for main monitor
-        if let Some(getdpiformonitor) = getdpiformonitor {
-            if self.dpi_aware {
-                let pt = POINT { x: 1, y: 1 };
-                let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                let mut dpix: UINT = 0;
-                let mut dpiy: UINT = 0;
-                let hr = getdpiformonitor(
-                    hm,
-                    MDT_EFFECTIVE_DPI,
-                    &mut dpix as *mut _ as _,
-                    &mut dpiy as *mut _ as _,
-                );
-                assert_eq!(hr, 0);
-                //  clamp window scale to an integer factor
-                self.window_scale = dpix as f32 / 96.0;
-            }
-        } else {
-            self.window_scale = 1.0;
+        if self.dpi_aware {
+            let pt = POINT { x: 1, y: 1 };
+            let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut dpix: UINT = 0;
+            let mut dpiy: UINT = 0;
+            let hr = GetDpiForMonitor(
+                hm,
+                MDT_EFFECTIVE_DPI,
+                &mut dpix as *mut _ as _,
+                &mut dpiy as *mut _ as _,
+            );
+            assert_eq!(hr, 0);
+            //  clamp window scale to an integer factor
+            self.window_scale = dpix as f32 / 96.0;
         }
         if high_dpi {
             self.content_scale = self.window_scale;
@@ -894,27 +1271,56 @@ impl Display {
             self.content_scale = 1.0;
             self.mouse_scale = 1.0 / self.window_scale;
         }
-        if !user32.is_null() {
-            FreeLibrary(user32);
-        }
-        if !shcore.is_null() {
-            FreeLibrary(shcore);
+    }
+
+    fn process_request(&mut self, request: Request) {
+        use Request::*;
+        match request {
+            ScheduleUpdate => {
+                self.update_requested = true;
+            }
+            SetCursorGrab(grab) => self.set_cursor_grab(grab),
+            ShowMouse(show) => self.show_mouse(show),
+            SetMouseCursor(icon) => self.set_mouse_cursor(icon),
+            SetWindowSize {
+                new_width,
+                new_height,
+            } => self.set_window_size(new_width as _, new_height as _),
+            SetWindowPosition { new_x, new_y } => self.set_window_position(new_x, new_y),
+            SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
+            ShowKeyboard(show) => {
+                // On Windows, ShowKeyboard controls IME state
+                if show {
+                    IME_USER_DISABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    IME_USER_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            SetImePosition { x, y } => {
+                self.set_ime_position(x, y);
+            }
+            SetImeEnabled(enabled) => {
+                self.set_ime_enabled(enabled);
+            }
+            UpdateTextInputState { .. } => {}
         }
     }
 }
 
 pub fn run<F>(conf: &Conf, f: F)
 where
-    F: 'static + FnOnce(&mut Context) -> Box<dyn EventHandler>,
+    F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
     unsafe {
+        if conf.high_dpi {
+            SetProcessDPIAware();
+        }
         let (wnd, dc) = create_window(
             &conf.window_title,
             conf.fullscreen,
             conf.window_resizable,
             conf.window_width as _,
             conf.window_height as _,
-            conf.headless,
         );
         if let Some(icon) = &conf.icon {
             set_icon(wnd, icon);
@@ -923,8 +1329,9 @@ where
         let libopengl32 = LibOpengl32::try_load().expect("Failed to load opengl32.dll.");
 
         let (msg_wnd, msg_dc) = create_msg_window();
-        let mut display = Display {
+        let mut display = WindowsDisplay {
             fullscreen: conf.fullscreen,
+            windowed_rect: None,
             dpi_aware: false,
             window_resizable: conf.window_resizable,
             cursor_grabbed: false,
@@ -932,18 +1339,31 @@ where
             content_scale: 1.,
             mouse_scale: 1.,
             window_scale: 1.,
+            show_cursor: true,
             user_cursor: false,
             cursor: std::ptr::null_mut(),
-            display_data: Default::default(),
             libopengl32,
             _msg_wnd: msg_wnd,
             msg_dc,
             wnd,
             dc,
+            event_handler: None,
+            modal_resizing_timer: 0,
+            update_requested: true,
+            ime_position: None,
         };
+        display.init_dpi(conf.high_dpi);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clipboard = Box::new(clipboard::WindowsClipboard::new());
+        crate::set_display(NativeDisplayData {
+            high_dpi: conf.high_dpi,
+            dpi_scale: display.window_scale,
+            blocking_event_loop: conf.platform.blocking_event_loop,
+            ..NativeDisplayData::new(conf.window_width, conf.window_height, tx, clipboard)
+        });
 
         display.update_dimensions(wnd);
-        display.init_dpi(conf.high_dpi);
 
         let mut wgl = wgl::Wgl::new(&mut display);
         let gl_ctx = wgl.create_context(
@@ -954,47 +1374,82 @@ where
 
         super::gl::load_gl_funcs(|proc| display.get_proc_address(proc));
 
-        let mut context = GraphicsContext::new(crate::gl::is_gl2());
+        // IMPORTANT: Show window AFTER WGL context is created
+        // This ensures IME initializes correctly when window gains focus
+        if !conf.headless {
+            ShowWindow(wnd, SW_SHOW);
+        }
+        // Register for raw mouse input (needed for raw_mouse_motion event)
+        let mut rawinputdevice: RAWINPUTDEVICE = std::mem::zeroed();
+        rawinputdevice.usUsagePage = HID_USAGE_PAGE_GENERIC;
+        rawinputdevice.usUsage = HID_USAGE_GENERIC_MOUSE;
+        rawinputdevice.hwndTarget = NULL as _;
+        let register_succeed = RegisterRawInputDevices(
+            &rawinputdevice as *const _,
+            1,
+            std::mem::size_of::<RAWINPUTDEVICE>() as _,
+        );
+        assert!(
+            register_succeed == 1,
+            "Win32: failed to register for raw mouse input!"
+        );
 
-        let event_handler = f(context.with_display(&mut display));
+        display.event_handler = Some(f());
 
-        let mut p = WindowPayload {
-            display,
-            context,
-            event_handler,
-        };
-        // well, technically this is UB and we are suppose to use *mut WindowPayload instead of &mut WindowPayload forever from now on...
-        // so if there going to be some weird bugs someday in the future - check this out!
-        SetWindowLongPtrA(wnd, GWLP_USERDATA, &mut p as *mut _ as _);
+        #[cfg(target_arch = "x86_64")]
+        SetWindowLongPtrA(wnd, GWLP_USERDATA, &mut display as *mut _ as isize);
+        #[cfg(target_arch = "x86")]
+        SetWindowLong(wnd, GWLP_USERDATA, &mut display as *mut _ as isize);
 
         let mut done = false;
-        while !(done || p.display.display_data.quit_ordered) {
-            let mut msg: MSG = std::mem::zeroed();
-            while PeekMessageW(&mut msg as *mut _ as _, NULL as _, 0, 0, PM_REMOVE) != 0 {
-                if WM_QUIT == msg.message {
+        while !(done || crate::native_display().lock().unwrap().quit_ordered) {
+            while let Ok(request) = rx.try_recv() {
+                display.process_request(request);
+            }
+
+            let mut dispatch_message = |mut msg: MSG| {
+                if msg.message == WM_QUIT {
                     done = true;
-                    continue;
                 } else {
                     TranslateMessage(&mut msg as *mut _ as _);
                     DispatchMessageW(&mut msg as *mut _ as _);
                 }
+            };
+            let mut msg: MSG = std::mem::zeroed();
+            let block_on_wait = conf.platform.blocking_event_loop && !display.update_requested;
+            if block_on_wait {
+                GetMessageW(&mut msg as *mut _ as _, NULL as _, 0, 0);
+                dispatch_message(msg);
+            } else {
+                while PeekMessageW(&mut msg as *mut _ as _, NULL as _, 0, 0, PM_REMOVE) != 0 {
+                    dispatch_message(msg);
+                }
             }
-            p.event_handler
-                .update(p.context.with_display(&mut p.display));
-            p.event_handler.draw(p.context.with_display(&mut p.display));
-            SwapBuffers(p.display.dc);
 
-            if p.display.update_dimensions(wnd) {
-                let width = p.display.display_data.screen_width as _;
-                let height = p.display.display_data.screen_height as _;
-                p.event_handler
-                    .resize_event(p.context.with_display(&mut p.display), width, height);
+            if display.update_dimensions(wnd) {
+                let d = crate::native_display().lock().unwrap();
+                let width = d.screen_width as f32;
+                let height = d.screen_height as f32;
+                drop(d);
+                display
+                    .event_handler
+                    .as_mut()
+                    .unwrap()
+                    .resize_event(width, height);
             }
-            if p.display.display_data.quit_requested {
-                PostMessageW(p.display.wnd, WM_CLOSE, 0, 0);
+            if !conf.platform.blocking_event_loop || display.update_requested {
+                display.update_requested = false;
+                display.event_handler.as_mut().unwrap().update();
+                display.event_handler.as_mut().unwrap().draw();
+
+                SwapBuffers(display.dc);
+            }
+            if crate::native_display().lock().unwrap().quit_requested {
+                PostMessageW(display.wnd, WM_CLOSE, 0, 0);
             }
         }
-        (p.display.libopengl32.wglDeleteContext)(gl_ctx);
+
+        (display.libopengl32.wglDeleteContext)(gl_ctx);
         DestroyWindow(wnd);
     }
 }

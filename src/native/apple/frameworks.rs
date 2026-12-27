@@ -14,10 +14,10 @@ pub use {
         class,
         declare::ClassDecl,
         msg_send,
-        runtime::{Class, Object, Protocol, Sel, BOOL, NO, YES},
+        runtime::{Class, Object, Sel, BOOL, NO, YES},
         sel, sel_impl, Encode, Encoding,
     },
-    std::{ffi::c_void, os::raw::c_ulong, ptr::NonNull},
+    std::{ffi::c_void, ptr::NonNull},
 };
 
 //use bitflags::bitflags;
@@ -75,10 +75,11 @@ extern "C" {
 extern "C" {
     pub static NSRunLoopCommonModes: ObjcId;
     pub static NSDefaultRunLoopMode: ObjcId;
+    pub static NSEventTrackingRunLoopMode: ObjcId;
     pub static NSProcessInfo: ObjcId;
     pub fn NSStringFromClass(class: ObjcId) -> ObjcId;
 
-    pub fn __CFStringMakeConstantString(cStr: *const ::std::os::raw::c_char) -> CFStringRef;
+    pub fn __CFStringMakeConstantString(cStr: *const ::core::ffi::c_char) -> CFStringRef;
 
     pub fn CFStringGetLength(theString: CFStringRef) -> u64;
     pub fn CFStringGetBytes(
@@ -113,6 +114,7 @@ extern "C" {
     pub static NSPasteboardURLReadingFileURLsOnlyKey: ObjcId;
     pub static NSTrackingArea: ObjcId;
     pub static NSStringPboardType: ObjcId;
+    pub static NSPasteboardTypeString: ObjcId;
     pub static NSPasteboardTypeFileURL: ObjcId;
 }
 
@@ -136,6 +138,10 @@ pub enum GLKViewDrawableStencilFormat {
 #[cfg(target_os = "ios")]
 #[link(name = "UIKit", kind = "framework")]
 extern "C" {
+    pub static UIKeyboardDidShowNotification: ObjcId;
+    pub static UIKeyboardWillHideNotification: ObjcId;
+    pub static UIKeyboardDidChangeFrameNotification: ObjcId;
+    pub static UIPasteboardNameGeneral: ObjcId;
     pub fn UIApplicationMain(
         argc: i32,
         argv: *mut *mut i8,
@@ -154,6 +160,8 @@ pub const kCGEventLeftMouseDown: u32 = 1;
 pub const kCGEventLeftMouseUp: u32 = 2;
 pub const kCGMouseEventClickState: u32 = 1;
 //pub const kCGEventSourceStateHIDSystemState: u32 = 1;
+
+type DataReleaseCallback = unsafe extern "C" fn(*mut c_void, *const c_void, usize);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -182,10 +190,48 @@ extern "C" {
         window_id: u32,
         imageoptions: u32,
     ) -> ObjcId;
+    pub fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> ObjcId;
+    pub fn CGAssociateMouseAndMouseCursorPosition(connected: bool);
+    pub fn CGWarpMouseCursorPosition(newCursorPosition: NSPoint);
+
+    pub fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bpc: usize,
+        bpp: usize,
+        bpr: usize,
+        colorspace: *const ObjcId,
+        bitmap_info: u32,
+        provider: *const ObjcId,
+        decode: *const c_void,
+        interpolate: bool,
+        intent: u32,
+    ) -> *const ObjcId;
+    pub fn CGImageRelease(image: *const ObjcId);
+
+    pub fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const u8,
+        size: usize,
+        callback: DataReleaseCallback,
+    ) -> *const ObjcId;
+    pub fn CGDataProviderRelease(provider: *const ObjcId);
+
+    pub fn CGColorSpaceCreateDeviceRGB() -> *const ObjcId;
+    pub fn CGColorSpaceRelease(space: *const ObjcId);
+}
+
+// Some CoreGraphics functions are only available on macOS
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
     pub fn CGMainDisplayID() -> u32;
     pub fn CGDisplayPixelsHigh(display: u32) -> u64;
-    pub fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> ObjcId;
 }
+
+pub const kCGBitmapByteOrderDefault: u32 = 0 << 12;
+pub const kCGImageAlphaLast: u32 = 3;
+pub const kCGRenderingIntentDefault: u32 = 0;
 
 #[link(name = "Metal", kind = "framework")]
 extern "C" {
@@ -194,10 +240,63 @@ extern "C" {
     pub fn MTLCopyAllDevices() -> ObjcId; //TODO: Array
 }
 
-#[link(name = "AVFoundation", kind = "framework")]
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CVTime {
+    pub time_value: i64,
+    pub time_scale: i32,
+    pub flags: i32,
+    pub epoch: i64,
+}
+
+#[cfg(target_os = "macos")]
+pub type CVDisplayLinkRef = *mut c_void;
+
+#[cfg(target_os = "macos")]
+pub type CVOptionFlags = u64;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CVTimeStamp {
+    pub version: u32,
+    pub video_time_scale: i32,
+    pub video_time: i64,
+    pub host_time: u64,
+    pub rate_scalar: f64,
+    pub video_refresh_period: i64,
+    pub smpte_time: i64,
+    pub flags: u64,
+    pub reserved: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub type CVDisplayLinkOutputCallback = extern "C" fn(
+    display_link: CVDisplayLinkRef,
+    now: *const CVTimeStamp,
+    output_time: *const CVTimeStamp,
+    flags_in: CVOptionFlags,
+    flags_out: *mut CVOptionFlags,
+    display_link_context: *mut c_void,
+) -> i32;
+
+#[cfg(target_os = "macos")]
+pub const kCVTimeIsIndefinite: i32 = 1 << 0;
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
-    pub static AVAudioUnitComponentManager: ObjcId;
-    pub static AVAudioUnit: ObjcId;
+    pub fn CVDisplayLinkCreateWithActiveCGDisplays(display_link_out: *mut CVDisplayLinkRef) -> i32;
+    pub fn CVDisplayLinkSetOutputCallback(
+        display_link: CVDisplayLinkRef,
+        callback: CVDisplayLinkOutputCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+    pub fn CVDisplayLinkStart(display_link: CVDisplayLinkRef) -> i32;
+    pub fn CVDisplayLinkStop(display_link: CVDisplayLinkRef) -> i32;
+    pub fn CVDisplayLinkRelease(display_link: CVDisplayLinkRef);
+    pub fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(display_link: CVDisplayLinkRef) -> CVTime;
 }
 
 // Foundation
@@ -255,13 +354,45 @@ pub struct NSRect {
     pub origin: NSPoint,
     pub size: NSSize,
 }
-
+impl NSRect {
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+}
 unsafe impl Encode for NSRect {
     fn encode() -> Encoding {
         let encoding = format!(
             "{{CGRect={}{}}}",
             NSPoint::encode().as_str(),
             NSSize::encode().as_str()
+        );
+        unsafe { Encoding::from_str(&encoding) }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Debug, Clone, Default, PartialEq)]
+pub struct UIEdgeInsets {
+    pub top: f64,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+}
+
+unsafe impl Encode for UIEdgeInsets {
+    fn encode() -> Encoding {
+        let encoding = format!(
+            "{{UIEdgeInsets={}{}{}{}}}",
+            f64::encode().as_str(),
+            f64::encode().as_str(),
+            f64::encode().as_str(),
+            f64::encode().as_str()
         );
         unsafe { Encoding::from_str(&encoding) }
     }
@@ -381,6 +512,8 @@ pub enum NSWindowStyleMask {
     NSFullSizeContentViewWindowMask = 1 << 15,
 }
 
+pub const NSWindowOcclusionStateVisible: u64 = 1 << 1;
+
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NSApplicationActivationOptions {
@@ -399,6 +532,13 @@ pub enum NSApplicationActivationPolicy {
 
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NSApplicationTerminateReply {
+    NSApplicationTerminateCancel = 0,
+    NSApplicationTerminateNow = 1,
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NSBackingStoreType {
     NSBackingStoreRetained = 0,
     NSBackingStoreNonretained = 1,
@@ -406,17 +546,17 @@ pub enum NSBackingStoreType {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
 pub struct NSRange {
     pub location: u64,
     pub length: u64,
 }
-/*
 impl NSRange {
     #[inline]
     pub fn new(location: u64, length: u64) -> NSRange {
-        NSRange {location, length}
+        NSRange { location, length }
     }
-}*/
+}
 
 unsafe impl Encode for NSRange {
     fn encode() -> Encoding {
@@ -502,6 +642,16 @@ pub struct MTLClearColor {
     pub blue: f64,
     pub alpha: f64,
 }
+impl MTLClearColor {
+    pub fn new(r: f64, g: f64, b: f64, a: f64) -> MTLClearColor {
+        MTLClearColor {
+            red: r,
+            green: g,
+            blue: b,
+            alpha: a,
+        }
+    }
+}
 
 #[repr(u64)]
 #[allow(non_camel_case_types)]
@@ -512,8 +662,106 @@ pub enum MTLPixelFormat {
     Stencil8 = 253,
     Depth24Unorm_Stencil8 = 255,
     Depth32Float_Stencil8 = 260,
+    RGBA8Unorm = 70,
+    RGBA16Float = 115,
 }
 
+/// See <https://developer.apple.com/documentation/metal/mtlsamplerminmagfilter>
+#[repr(u64)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MTLSamplerMinMagFilter {
+    Nearest = 0,
+    Linear = 1,
+}
+
+/// See <https://developer.apple.com/documentation/metal/mtlsamplermipfilter>
+#[repr(u64)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MTLSamplerMipFilter {
+    NotMipmapped = 0,
+    Nearest = 1,
+    Linear = 2,
+}
+
+/// See <https://developer.apple.com/documentation/metal/mtlsampleraddressmode>
+#[repr(u64)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MTLSamplerAddressMode {
+    ClampToEdge = 0,
+    MirrorClampToEdge = 1,
+    Repeat = 2,
+    MirrorRepeat = 3,
+    ClampToZero = 4,
+    ClampToBorderColor = 5,
+}
+
+#[repr(u64)]
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MTLVertexFormat {
+    Invalid = 0,
+    UChar2 = 1,
+    UChar3 = 2,
+    UChar4 = 3,
+    Char2 = 4,
+    Char3 = 5,
+    Char4 = 6,
+    UChar2Normalized = 7,
+    UChar3Normalized = 8,
+    UChar4Normalized = 9,
+    Char2Normalized = 10,
+    Char3Normalized = 11,
+    Char4Normalized = 12,
+    UShort2 = 13,
+    UShort3 = 14,
+    UShort4 = 15,
+    Short2 = 16,
+    Short3 = 17,
+    Short4 = 18,
+    UShort2Normalized = 19,
+    UShort3Normalized = 20,
+    UShort4Normalized = 21,
+    Short2Normalized = 22,
+    Short3Normalized = 23,
+    Short4Normalized = 24,
+    Half2 = 25,
+    Half3 = 26,
+    Half4 = 27,
+    Float = 28,
+    Float2 = 29,
+    Float3 = 30,
+    Float4 = 31,
+    Int = 32,
+    Int2 = 33,
+    Int3 = 34,
+    Int4 = 35,
+    UInt = 36,
+    UInt2 = 37,
+    UInt3 = 38,
+    UInt4 = 39,
+    Int1010102Normalized = 40,
+    UInt1010102Normalized = 41,
+    UChar4Normalized_BGRA = 42,
+    UChar = 45,
+    Char = 46,
+    UCharNormalized = 47,
+    CharNormalized = 48,
+    UShort = 49,
+    Short = 50,
+    UShortNormalized = 51,
+    ShortNormalized = 52,
+    Half = 53,
+}
+
+#[repr(u64)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum MTLVertexStepFunction {
+    Constant = 0,
+    PerVertex = 1,
+    PerInstance = 2,
+    PerPatch = 3,
+    PerPatchControlPoint = 4,
+}
 #[repr(u64)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -702,9 +950,18 @@ pub enum NSDragOperation {
 
 unsafe impl Encode for NSDragOperation {
     fn encode() -> Encoding {
-        let encoding = format!("Q");
+        let encoding = "Q".to_string();
         unsafe { Encoding::from_str(&encoding) }
     }
+}
+
+#[repr(C)]
+#[derive(Copy, Debug, Clone)]
+pub struct MTLScissorRect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
 }
 
 // CORE AUDIO
@@ -879,7 +1136,7 @@ pub struct SMPTETime {
 pub struct _AudioBuffer {
     pub mNumberChannels: u32,
     pub mDataByteSize: u32,
-    pub mData: *mut ::std::os::raw::c_void,
+    pub mData: *mut ::core::ffi::c_void,
 }
 
 pub const MAX_AUDIO_BUFFERS: usize = 8;
@@ -1120,57 +1377,6 @@ pub struct MIDIEventPacket {
     pub timeStamp: MIDITimeStamp,
     pub wordCount: u32,
     pub words: [u32; 64usize],
-}
-
-#[link(name = "CoreMIDI", kind = "framework")]
-extern "C" {
-    pub static kMIDIPropertyManufacturer: CFStringRef;
-    pub static kMIDIPropertyDisplayName: CFStringRef;
-    pub static kMIDIPropertyUniqueID: CFStringRef;
-
-    pub fn MIDIGetNumberOfSources() -> ItemCount;
-    pub fn MIDIGetSource(sourceIndex0: ItemCount) -> MIDIEndpointRef;
-
-    pub fn MIDIGetNumberOfDestinations() -> ItemCount;
-    pub fn MIDIGetDestination(sourceIndex0: ItemCount) -> MIDIEndpointRef;
-
-    pub fn MIDIClientCreateWithBlock(
-        name: CFStringRef,
-        outClient: *mut MIDIClientRef,
-        notifyBlock: ObjcId,
-    ) -> OSStatus;
-
-    pub fn MIDIInputPortCreateWithProtocol(
-        client: MIDIClientRef,
-        portName: CFStringRef,
-        protocol: MIDIProtocolID,
-        outPort: *mut MIDIPortRef,
-        receiveBlock: ObjcId,
-    ) -> OSStatus;
-
-    pub fn MIDIOutputPortCreate(
-        client: MIDIClientRef,
-        portName: CFStringRef,
-        outPort: *mut MIDIPortRef,
-    ) -> OSStatus;
-
-    pub fn MIDIObjectGetStringProperty(
-        obj: MIDIObjectRef,
-        propertyID: CFStringRef,
-        str_: *mut CFStringRef,
-    ) -> OSStatus;
-
-    pub fn MIDIObjectGetIntegerProperty(
-        obj: MIDIObjectRef,
-        propertyID: CFStringRef,
-        outValue: *mut i32,
-    ) -> OSStatus;
-
-    pub fn MIDIPortConnectSource(
-        port: MIDIPortRef,
-        source: MIDIEndpointRef,
-        connRefCon: *mut ::std::os::raw::c_void,
-    ) -> OSStatus;
 }
 
 pub const NSOpenGLContextParameterSwapInterval: i32 = 222;

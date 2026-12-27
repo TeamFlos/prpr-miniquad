@@ -1,6 +1,6 @@
-#![allow(dead_code, non_snake_case)]
+#![allow(dead_code, non_snake_case, clippy::upper_case_acronyms)]
 
-use super::{libx11::*, X11Display};
+use super::{libx11::*, X11Error};
 
 use crate::native::module;
 
@@ -30,19 +30,19 @@ pub const GLX_CONTEXT_CORE_PROFILE_BIT_ARB: libc::c_int = 0x1 as libc::c_int;
 pub const GLX_CONTEXT_FLAGS_ARB: libc::c_int = 0x2094 as libc::c_int;
 pub const GLX_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB: libc::c_int = 0x2 as libc::c_int;
 
-pub type GLenum = ::std::os::raw::c_uint;
-pub type GLboolean = ::std::os::raw::c_uchar;
-pub type GLbitfield = ::std::os::raw::c_uint;
-pub type GLvoid = ::std::os::raw::c_void;
-pub type GLbyte = ::std::os::raw::c_schar;
-pub type GLshort = ::std::os::raw::c_short;
-pub type GLint = ::std::os::raw::c_int;
-pub type GLubyte = ::std::os::raw::c_uchar;
-pub type GLushort = ::std::os::raw::c_ushort;
-pub type GLuint = ::std::os::raw::c_uint;
-pub type GLuint64 = ::std::os::raw::c_ulonglong;
-pub type GLsizei = ::std::os::raw::c_int;
-pub type GLchar = ::std::os::raw::c_char;
+pub type GLenum = ::core::ffi::c_uint;
+pub type GLboolean = ::core::ffi::c_uchar;
+pub type GLbitfield = ::core::ffi::c_uint;
+pub type GLvoid = ::core::ffi::c_void;
+pub type GLbyte = ::core::ffi::c_schar;
+pub type GLshort = ::core::ffi::c_short;
+pub type GLint = ::core::ffi::c_int;
+pub type GLubyte = ::core::ffi::c_uchar;
+pub type GLushort = ::core::ffi::c_ushort;
+pub type GLuint = ::core::ffi::c_uint;
+pub type GLuint64 = ::core::ffi::c_ulonglong;
+pub type GLsizei = ::core::ffi::c_int;
+pub type GLchar = ::core::ffi::c_char;
 
 pub type PFNGLXDESTROYCONTEXTPROC =
     Option<unsafe extern "C" fn(_: *mut Display, _: GLXContext) -> ()>;
@@ -128,7 +128,7 @@ pub struct LibGlx {
 }
 
 impl LibGlx {
-    pub fn try_load() -> Option<LibGlx> {
+    pub fn try_load() -> Result<LibGlx, module::Error> {
         module::Module::load("libGL.so")
             .or_else(|_| module::Module::load("libGL.so.1"))
             .map(|module| LibGlx {
@@ -149,7 +149,6 @@ impl LibGlx {
                 glxGetVisualFromFBConfig: module.get_symbol("glXGetVisualFromFBConfig").ok(),
                 module,
             })
-            .ok()
     }
 
     pub unsafe fn get_procaddr(&self, procname: &str) -> Option<unsafe extern "C" fn() -> ()> {
@@ -212,31 +211,36 @@ pub struct Glx {
 }
 
 impl Glx {
-    pub unsafe fn init(display: &mut X11Display) -> Option<Glx> {
+    pub unsafe fn init(
+        libx11: &mut LibX11,
+        display: *mut Display,
+        screen: i32,
+        conf: &crate::conf::Conf,
+    ) -> Result<Glx, X11Error> {
         let mut libgl = LibGlx::try_load()?;
 
         let mut errorbase = 0;
         let mut eventbase = 0;
 
-        if (libgl.glxQueryExtension.unwrap())(display.display, &mut errorbase, &mut eventbase) == 0
-        {
-            println!("GLX: GLX extension not found");
-            return None;
+        if (libgl.glxQueryExtension.unwrap())(display, &mut errorbase, &mut eventbase) == 0 {
+            return Err(X11Error::GLXError("GLX extension not found".to_string()));
         }
 
         let mut glx_major = 0;
         let mut glx_minor = 0;
 
-        if (libgl.glxQueryVersion.unwrap())(display.display, &mut glx_major, &mut glx_minor) == 0 {
-            println!("GLX: Failed to query GLX version");
-            return None;
+        if (libgl.glxQueryVersion.unwrap())(display, &mut glx_major, &mut glx_minor) == 0 {
+            return Err(X11Error::GLXError(
+                "Failed to query GLX version".to_string(),
+            ));
         }
         if glx_major == 1 && glx_minor < 3 {
-            println!("GLX: GLX version 1.3 is required");
-            return None;
+            return Err(X11Error::GLXError(
+                "GLX version 1.3 is required".to_string(),
+            ));
         }
 
-        let exts = (libgl.glxQueryExtensionsString.unwrap())(display.display, display.screen);
+        let exts = (libgl.glxQueryExtensionsString.unwrap())(display, screen);
         let extensions = std::ffi::CStr::from_ptr(exts).to_str().unwrap().to_owned();
 
         let multisample = extensions.contains("GLX_ARB_multisample");
@@ -254,17 +258,18 @@ impl Glx {
 
         let fbconfig = choose_fbconfig(
             &mut libgl,
-            &mut display.libx11,
-            display.display,
-            display.screen,
+            libx11,
+            display,
+            screen,
             multisample,
+            conf.sample_count,
         );
         assert!(
             !fbconfig.is_null(),
             "GLX: Failed to find a suitable GLXFBConfig"
         );
 
-        let result = libgl.glxGetVisualFromFBConfig.unwrap()(display.display, fbconfig);
+        let result = libgl.glxGetVisualFromFBConfig.unwrap()(display, fbconfig);
         assert!(
             !result.is_null(),
             "GLX: Failed to retrieve Visual for GLXFBConfig"
@@ -273,7 +278,7 @@ impl Glx {
         let visual = (*result).visual;
         let depth = (*result).depth;
 
-        (display.libx11.XFree)(result as *mut libc::c_void);
+        (libx11.XFree)(result as *mut libc::c_void);
 
         let extensions_string = extensions;
         let mut extensions = GlxExtensions {
@@ -298,7 +303,7 @@ impl Glx {
                 std::mem::transmute_copy(&libgl.get_procaddr("glXCreateContextAttribsARB"))
         };
 
-        Some(Glx {
+        Ok(Glx {
             libgl,
             multisample,
             visual,
@@ -310,7 +315,7 @@ impl Glx {
 
     pub unsafe fn create_context(
         &mut self,
-        display: &mut X11Display,
+        display: *mut Display,
         window: Window,
     ) -> (GLXContext, GLXWindow) {
         if self.extensions.glxCreateContextAttribsARB.is_none() {
@@ -329,7 +334,7 @@ impl Glx {
             0,
         ];
         let glx_ctx = self.extensions.glxCreateContextAttribsARB.unwrap()(
-            display.display,
+            display,
             self.fbconfig,
             std::ptr::null_mut(),
             true as _,
@@ -338,12 +343,8 @@ impl Glx {
         assert!(!glx_ctx.is_null(), "GLX: failed to create GL context");
         // _sapp_x11_release_error_handler(libx11);
 
-        let glx_window = self.libgl.glxCreateWindow.unwrap()(
-            display.display,
-            self.fbconfig,
-            window,
-            std::ptr::null(),
-        );
+        let glx_window =
+            self.libgl.glxCreateWindow.unwrap()(display, self.fbconfig, window, std::ptr::null());
         assert!(glx_window != 0, "GLX: failed to create window");
 
         (glx_ctx, glx_window)
@@ -351,42 +352,42 @@ impl Glx {
 
     pub unsafe fn destroy_context(
         &mut self,
-        display: &mut X11Display,
+        display: *mut Display,
         window: GLXWindow,
         ctx: GLXContext,
     ) {
         if window != 0 {
-            self.libgl.glxDestroyWindow.unwrap()(display.display, window);
+            self.libgl.glxDestroyWindow.unwrap()(display, window);
         }
         if !ctx.is_null() {
-            self.libgl.glxDestroyContext.unwrap()(display.display, ctx);
+            self.libgl.glxDestroyContext.unwrap()(display, ctx);
         };
     }
 
     pub unsafe fn make_current(
         &mut self,
-        display: &mut X11Display,
+        display: *mut Display,
         window: GLXWindow,
         ctx: GLXContext,
     ) {
-        self.libgl.glxMakeCurrent.unwrap()(display.display, window, ctx);
+        self.libgl.glxMakeCurrent.unwrap()(display, window, ctx);
     }
 
-    pub unsafe fn swap_buffers(&mut self, display: &mut X11Display, window: GLXWindow) {
-        self.libgl.glxSwapBuffers.unwrap()(display.display, window);
+    pub unsafe fn swap_buffers(&mut self, display: *mut Display, window: GLXWindow) {
+        self.libgl.glxSwapBuffers.unwrap()(display, window);
     }
 
     pub unsafe fn swap_interval(
         &mut self,
-        display: &mut X11Display,
+        display: *mut Display,
         window: GLXWindow,
         ctx: GLXContext,
         interval: i32,
     ) {
-        self.libgl.glxMakeCurrent.unwrap()(display.display, window, ctx);
+        self.libgl.glxMakeCurrent.unwrap()(display, window, ctx);
 
         if self.extensions.glxSwapIntervalExt.is_some() {
-            self.extensions.glxSwapIntervalExt.unwrap()(display.display, window, interval);
+            self.extensions.glxSwapIntervalExt.unwrap()(display, window, interval);
         } else if self.extensions.glxSwapIntervalMesa.is_some() {
             self.extensions.glxSwapIntervalMesa.unwrap()(interval);
         };
@@ -400,23 +401,20 @@ unsafe fn choose_fbconfig(
     display: *mut Display,
     screen: i32,
     multisample: bool,
+    desired_sample_count: i32,
 ) -> GLXFBConfig {
-    let desired_sample_count = 4;
-
-    let native_configs: *mut GLXFBConfig;
-    let closest: *const GLFBConfig;
     let mut native_count: libc::c_int = 0;
     let mut usable_count;
-    let vendor;
     let mut trust_window_bit = true;
-    vendor = (libgl.glxGetClientString.unwrap())(display, GLX_VENDOR);
+    let vendor = (libgl.glxGetClientString.unwrap())(display, GLX_VENDOR);
     if !vendor.is_null()
         && libc::strcmp(vendor, b"Chromium\x00" as *const u8 as *const libc::c_char)
             == 0 as libc::c_int
     {
         trust_window_bit = false
     }
-    native_configs = (libgl.glxGetFBConfigs.unwrap())(display, screen, &mut native_count);
+    let native_configs: *mut GLXFBConfig =
+        (libgl.glxGetFBConfigs.unwrap())(display, screen, &mut native_count);
 
     if native_configs.is_null() || native_count == 0 {
         panic!("GLX: No GLXFBConfigs returned");
@@ -432,7 +430,7 @@ unsafe fn choose_fbconfig(
         let glx_attrib = |fbconfig, attrib| {
             let mut value: libc::c_int = 0;
             (libgl.glxGetFBConfigAttrib.unwrap())(display, fbconfig, attrib, &mut value);
-            return value;
+            value
         };
 
         if 0 == glx_attrib(n, GLX_RENDER_TYPE) & GLX_RGBA_BIT {
@@ -461,30 +459,34 @@ unsafe fn choose_fbconfig(
         usable_count += 1
     }
 
-    let mut desired = GLFBConfig::default();
-    desired.red_bits = 8;
-    desired.green_bits = 8;
-    desired.blue_bits = 8;
-    desired.alpha_bits = 8;
-    desired.depth_bits = 24;
-    desired.stencil_bits = 8;
-    desired.doublebuffer = true;
-    desired.samples = if desired_sample_count > 1 {
-        desired_sample_count
-    } else {
-        0
-    };
-    closest = gl_choose_fbconfig(
-        &mut desired,
-        usable_configs.as_mut_ptr(),
-        usable_count as libc::c_uint,
-    );
     let mut result = 0 as GLXFBConfig;
-    if !closest.is_null() {
-        result = (*closest).handle as GLXFBConfig
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        let mut desired = GLFBConfig::default();
+        desired.red_bits = 8;
+        desired.green_bits = 8;
+        desired.blue_bits = 8;
+        desired.alpha_bits = 8;
+        desired.depth_bits = 24;
+        desired.stencil_bits = 8;
+        desired.doublebuffer = true;
+        desired.samples = if desired_sample_count > 1 {
+            desired_sample_count
+        } else {
+            0
+        };
+
+        let closest: *const GLFBConfig = gl_choose_fbconfig(
+            &desired,
+            usable_configs.as_mut_ptr(),
+            usable_count as libc::c_uint,
+        );
+        if !closest.is_null() {
+            result = (*closest).handle as GLXFBConfig
+        }
+        (libx11.XFree)(native_configs as *mut libc::c_void);
     }
-    (libx11.XFree)(native_configs as *mut libc::c_void);
-    return result;
+    result
 }
 
 pub unsafe extern "C" fn gl_choose_fbconfig(
@@ -559,6 +561,7 @@ pub unsafe extern "C" fn gl_choose_fbconfig(
                 extra_diff += ((*desired).samples - (*current).samples)
                     * ((*desired).samples - (*current).samples);
             }
+            #[allow(clippy::comparison_chain)]
             if missing < least_missing {
                 closest = current
             } else if missing == least_missing {
@@ -580,5 +583,5 @@ pub unsafe extern "C" fn gl_choose_fbconfig(
             }
         }
     }
-    return closest;
+    closest
 }
