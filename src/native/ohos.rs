@@ -571,8 +571,10 @@ where
 {
     use std::panic;
     panic::set_hook(Box::new(|info| hilog_fatal!(info)));
-    let env = OHOS_ENV.as_ref().expect("OHOS_ENV is not initialized");
-    let exports = OHOS_EXPORTS
+    let env = (*std::ptr::addr_of!(OHOS_ENV))
+        .as_ref()
+        .expect("OHOS_ENV is not initialized");
+    let exports = (*std::ptr::addr_of!(OHOS_EXPORTS))
         .as_ref()
         .expect("OHOS_EXPORTS is not initialized");
     let xcomponent = XComponent::init(*env, *exports).expect("Failed to initialize XComponent");
