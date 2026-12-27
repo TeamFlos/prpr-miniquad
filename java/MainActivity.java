@@ -248,7 +248,7 @@ class QuadSurface
                 getHandler().removeCallbacks(mLongPressRunnable);
                 getHandler().postDelayed(mLongPressRunnable, 500);
             }
-            QuadNative.surfaceOnTouch(id, 0, x, y);
+            QuadNative.surfaceOnTouch(id, 2, x, y);
 
             break;
         }
@@ -260,7 +260,7 @@ class QuadSurface
                 if (Math.hypot(x - mDownX, y - mDownY) > 25 && getHandler() != null) {
                     getHandler().removeCallbacks(mLongPressRunnable);
                 }
-                QuadNative.surfaceOnTouch(id, 1, x, y);
+                QuadNative.surfaceOnTouch(id, 0, x, y);
             }
             break;
         }
@@ -279,7 +279,7 @@ class QuadSurface
                     imm.viewClicked(MainActivity.sHiddenEditText);
                 }
             }
-            int phase = mIsLongPress ? 3 : 2;
+            int phase = mIsLongPress ? 3 : 1;
             QuadNative.surfaceOnTouch(id, phase, x, y);
             break;
         }
