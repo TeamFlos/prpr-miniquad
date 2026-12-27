@@ -19,7 +19,7 @@ use {
     std::{
         cell::RefCell,
         os::raw::c_void,
-        sync::{mpsc, Arc, Mutex},
+        sync::{mpsc, Arc, Mutex, OnceLock},
     },
 };
 
@@ -345,18 +345,9 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
                 // Use the UITouch pointer as a stable ID instead of loop index
                 let touch_id = ios_touch as u64;
                 let mut ios_pos: NSPoint = msg_send![ios_touch, locationInView: this];
-
-                if native_display().lock().unwrap().high_dpi {
-                    let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-                    let scale: f64 = msg_send![main_screen, scale];
-
-                    ios_pos.x *= scale;
-                    ios_pos.y *= scale;
-                } else {
-                    let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
-                    ios_pos.x *= content_scale_factor;
-                    ios_pos.y *= content_scale_factor;
-                }
+                let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
+                ios_pos.x *= content_scale_factor;
+                ios_pos.y *= content_scale_factor;
 
                 let time: f64 = msg_send![ios_touch, timestamp];
                 send_message(Message::Touch {
@@ -441,15 +432,8 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadViewDlg", superclass).unwrap();
 
     extern "C" fn draw_in_rect(this: &Object, _: Sel, _: ObjcId, _: ObjcId) {
-        static DRAW_ENTER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let draw_count = DRAW_ENTER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if draw_count == 0 || draw_count == 60 || draw_count % 300 == 0 {
-            log(&format!("[miniquad] draw_in_rect entered (call count: {})", draw_count));
-        }
-
         let payload = get_window_payload(this);
         if payload.event_handler.is_none() {
-            log("[miniquad] draw_in_rect: initializing event handler");
             payload.init_event_handler();
         }
 
@@ -698,7 +682,7 @@ struct View {
     _gles2: bool,
 }
 
-unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, high_dpi: bool) -> View {
+unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, scale: f64) -> View {
     let container_view: ObjcId = msg_send![class!(UIView), alloc];
     let container_view: ObjcId = msg_send![container_view, initWithFrame: screen_rect];
     let black_color: ObjcId = msg_send![class!(UIColor), blackColor];
@@ -736,14 +720,7 @@ unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, high_dpi: 
     msg_send_![glk_view_obj, setEnableSetNeedsDisplay: YES];
     msg_send_![glk_view_obj, setUserInteractionEnabled: YES];
     msg_send_![glk_view_obj, setMultipleTouchEnabled: YES];
-    if high_dpi {
-        let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-        let scale: f64 = msg_send![main_screen, scale];
-
-        msg_send_![glk_view_obj, setContentScaleFactor: scale];
-    } else {
-        msg_send_![glk_view_obj, setContentScaleFactor: 1.0];
-    }
+    msg_send_![glk_view_obj, setContentScaleFactor: scale];
 
     let view_ctrl_obj: ObjcId = msg_send![define_view_controller(), alloc];
     let view_ctrl_obj: ObjcId = msg_send![view_ctrl_obj, init];
@@ -774,7 +751,7 @@ unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, high_dpi: 
     }
 }
 
-unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: bool) -> View {
+unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, scale: f64) -> View {
     let container_view: ObjcId = msg_send![class!(UIView), alloc];
     let container_view: ObjcId = msg_send![container_view, initWithFrame: screen_rect];
     let black_color: ObjcId = msg_send![class!(UIColor), blackColor];
@@ -800,14 +777,7 @@ unsafe fn create_metal_view(screen_rect: NSRect, sample_count: i32, _high_dpi: b
     msg_send_![mtk_view_obj, setDevice: device];
     msg_send_![mtk_view_obj, setUserInteractionEnabled: YES];
     msg_send_![mtk_view_obj, setMultipleTouchEnabled: YES];
-
-    if _high_dpi {
-        let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-        let scale: f64 = msg_send![main_screen, scale];
-        msg_send_![mtk_view_obj, setContentScaleFactor: scale];
-    } else {
-        msg_send_![mtk_view_obj, setContentScaleFactor: 1.0];
-    }
+    msg_send_![mtk_view_obj, setContentScaleFactor: scale];
 
     if sample_count > 1 {
         msg_send_![mtk_view_obj, setSampleCount: sample_count as u64];
@@ -863,6 +833,310 @@ impl crate::native::Clipboard for IosClipboard {
     }
 }
 
+fn notify_pause_resume(paused: bool) {
+    let listener = native_display()
+        .lock()
+        .ok()
+        .and_then(|d| d.pause_resume_listener);
+    if let Some(listener) = listener {
+        listener(paused);
+    }
+    send_message(if paused {
+        Message::Pause
+    } else {
+        Message::Resume
+    });
+}
+
+unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
+    let Some((f, conf)) = (*std::ptr::addr_of_mut!(RUN_ARGS)).take() else {
+        return nil;
+    };
+
+    let (screen, screen_rect) = if !window_scene.is_null() {
+        let screen: ObjcId = msg_send![window_scene, screen];
+        let coord_space: ObjcId = msg_send![window_scene, coordinateSpace];
+        let rect: NSRect = msg_send![coord_space, bounds];
+        (screen, rect)
+    } else {
+        let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
+        let rect: NSRect = msg_send![main_screen, bounds];
+        (main_screen, rect)
+    };
+
+    let scale: f64 = if conf.high_dpi && !screen.is_null() {
+        msg_send![screen, scale]
+    } else {
+        1.0
+    };
+    let screen_width = (screen_rect.size.width * scale) as i32;
+    let screen_height = (screen_rect.size.height * scale) as i32;
+
+    let view = match conf.platform.apple_gfx_api {
+        AppleGfxApi::OpenGl => create_opengl_view(screen_rect, conf.sample_count, scale),
+        AppleGfxApi::Metal => create_metal_view(screen_rect, conf.sample_count, scale),
+    };
+
+    let (textfield_dlg, textfield) = {
+        let textview_dlg = msg_send_![msg_send_![define_textview_dlg(), alloc], init];
+        let custom_class = define_hidden_textview();
+        let textview = msg_send_![
+            msg_send_![custom_class, alloc],
+            initWithFrame: screen_rect];
+        msg_send_![textview, setAutocapitalizationType: 0]; // UITextAutocapitalizationTypeNone
+        msg_send_![textview, setAutocorrectionType: 2]; // UITextAutocorrectionTypeYes / Default
+        msg_send_![textview, setSpellCheckingType: 2]; // UITextSpellCheckingTypeYes / Default
+
+        let font: ObjcId = msg_send![class!(UIFont), systemFontOfSize: 16.0f64];
+        if !font.is_null() {
+            let _: () = msg_send![textview, setFont: font];
+        }
+
+        let clear_color: ObjcId = msg_send![class!(UIColor), clearColor];
+        msg_send_![textview, setTintColor: clear_color];
+        msg_send_![textview, setTextColor: clear_color];
+        msg_send_![textview, setBackgroundColor: clear_color];
+        msg_send_![textview, setDelegate: textview_dlg];
+        msg_send_![textview, setText: apple_util::str_to_nsstring("")];
+        msg_send_![view.view, addSubview: textview];
+
+        let long_press_recognizer = msg_send_![
+            msg_send_![class!(UILongPressGestureRecognizer), alloc],
+            initWithTarget: textview_dlg
+            action: sel!(handleLongPress:)
+        ];
+        msg_send_![long_press_recognizer, setMinimumPressDuration: 0.45f64];
+        msg_send_![long_press_recognizer, setCancelsTouchesInView: NO];
+        msg_send_![view.view, addGestureRecognizer: long_press_recognizer];
+
+        let notification_center = msg_send_![class!(NSNotificationCenter), defaultCenter];
+        let will_show = apple_util::str_to_nsstring("UIKeyboardWillShowNotification");
+        let will_hide = apple_util::str_to_nsstring("UIKeyboardWillHideNotification");
+        let will_change = apple_util::str_to_nsstring("UIKeyboardWillChangeFrameNotification");
+        let did_show = apple_util::str_to_nsstring("UIKeyboardDidShowNotification");
+        let did_change = apple_util::str_to_nsstring("UIKeyboardDidChangeFrameNotification");
+
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(keyboardWasShown:)
+                   name:will_show object:nil];
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(keyboardWillBeHidden:)
+                   name:will_hide object:nil];
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(keyboardDidChangeFrame:)
+                   name:will_change object:nil];
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(keyboardWasShown:)
+                   name:did_show object:nil];
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(keyboardDidChangeFrame:)
+                   name:did_change object:nil];
+        let text_did_change_name =
+            apple_util::str_to_nsstring("UITextViewTextDidChangeNotification");
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(textViewDidChangeNotification:)
+                   name:text_did_change_name object:textview];
+        let selection_did_change_name =
+            apple_util::str_to_nsstring("UITextViewTextDidChangeSelectionNotification");
+        msg_send_![notification_center, addObserver:textview_dlg
+                   selector:sel!(textViewDidChangeSelectionNotification:)
+                   name:selection_did_change_name object:textview];
+        (textview_dlg, textview)
+    };
+
+    let (tx, messages_rx) = std::sync::mpsc::channel();
+
+    MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx));
+
+    let clipboard = Box::new(IosClipboard);
+    let (tx, requests_rx) = std::sync::mpsc::channel();
+    crate::set_display(NativeDisplayData {
+        high_dpi: conf.high_dpi,
+        dpi_scale: scale as f32,
+        gfx_api: conf.platform.apple_gfx_api,
+        blocking_event_loop: conf.platform.blocking_event_loop,
+        view: view.view,
+        view_ctrl: view.view_ctrl,
+        ..NativeDisplayData::new(screen_width, screen_height, tx, clipboard)
+    });
+
+    let state_original = Arc::new(Mutex::new(MainThreadState {
+        quit: false,
+        paused: false,
+        update_requested: true,
+        view: view.view,
+        keymods: KeyMods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            logo: false,
+        },
+    }));
+
+    let payload = Box::new(IosDisplay {
+        view: view.view,
+        view_dlg: view.view_dlg,
+        view_ctrl: view.view_ctrl,
+        display_link: view.display_link,
+        textfield,
+        _textfield_dlg: textfield_dlg,
+        current_element_id: 0,
+        gfx_api: conf.platform.apple_gfx_api,
+
+        f: Some(Box::new(f)),
+        event_handler: None,
+        _gles2: view._gles2,
+        state: state_original.clone(),
+        requests_rx,
+        messages_rx,
+        blocking_event_loop: conf.platform.blocking_event_loop,
+        pause_transition_frame: false,
+    });
+    let payload_ptr = Box::into_raw(payload) as *mut std::ffi::c_void;
+
+    (*view.view).set_ivar("display_ptr", payload_ptr);
+    (*view.view_dlg).set_ivar("display_ptr", payload_ptr);
+    (*textfield_dlg).set_ivar("display_ptr", payload_ptr);
+
+    let window: ObjcId = msg_send![class!(UIWindow), alloc];
+    let window: ObjcId = if !window_scene.is_null() {
+        let w: ObjcId = msg_send![window, initWithWindowScene: window_scene];
+        let _: () = msg_send![w, setFrame: screen_rect];
+        w
+    } else {
+        msg_send![window, initWithFrame: screen_rect]
+    };
+    msg_send_![window, setRootViewController: view.view_ctrl];
+    msg_send_![
+        view.view_ctrl,
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures
+    ];
+    msg_send_![window, makeKeyAndVisible];
+    window
+}
+
+pub fn define_scene_delegate() -> *const Class {
+    static SCENE_DELEGATE_CLASS: OnceLock<&'static Class> = OnceLock::new();
+    *SCENE_DELEGATE_CLASS.get_or_init(|| {
+        let superclass = class!(UIResponder);
+        let mut decl = ClassDecl::new("QuadSceneDelegate", superclass).unwrap();
+        decl.add_ivar::<ObjcId>("window");
+
+        if let Some(proto) = objc::runtime::Protocol::get("UIWindowSceneDelegate") {
+            decl.add_protocol(proto);
+        } else if let Some(proto) = objc::runtime::Protocol::get("UISceneDelegate") {
+            decl.add_protocol(proto);
+        }
+
+        unsafe fn matches_scene_protocol(proto: ObjcId) -> bool {
+            if proto.is_null() {
+                return false;
+            }
+            let name_ptr = objc::runtime::protocol_getName(proto as *const objc::runtime::Protocol);
+            if name_ptr.is_null() {
+                return false;
+            }
+            matches!(
+                std::ffi::CStr::from_ptr(name_ptr).to_bytes(),
+                b"UISceneDelegate" | b"UIWindowSceneDelegate" | b"NSObject"
+            )
+        }
+
+        extern "C" fn class_conforms_to_protocol(_: &Class, _: Sel, proto: ObjcId) -> BOOL {
+            unsafe {
+                if matches_scene_protocol(proto) {
+                    YES
+                } else {
+                    msg_send![class!(UIResponder), conformsToProtocol: proto]
+                }
+            }
+        }
+
+        extern "C" fn instance_conforms_to_protocol(_: &Object, _: Sel, proto: ObjcId) -> BOOL {
+            unsafe {
+                if matches_scene_protocol(proto) {
+                    YES
+                } else {
+                    msg_send![class!(UIResponder), conformsToProtocol: proto]
+                }
+            }
+        }
+
+        extern "C" fn get_window(this: &Object, _: Sel) -> ObjcId {
+            unsafe { *this.get_ivar("window") }
+        }
+
+        extern "C" fn set_window(this: &mut Object, _: Sel, window: ObjcId) {
+            unsafe {
+                this.set_ivar("window", window);
+            }
+        }
+
+        extern "C" fn scene_will_connect(
+            this: &Object,
+            _: Sel,
+            scene: ObjcId,
+            _session: ObjcId,
+            _options: ObjcId,
+        ) {
+            unsafe {
+                let Some(window_scene_cls) = Class::get("UIWindowScene") else {
+                    return;
+                };
+                let is_window_scene: BOOL = msg_send![scene, isKindOfClass: window_scene_cls];
+                if is_window_scene == NO {
+                    return;
+                }
+                let window = setup_window(scene);
+                if !window.is_null() {
+                    let delegate_mut = this as *const Object as *mut Object;
+                    (*delegate_mut).set_ivar("window", window);
+                }
+            }
+        }
+
+        extern "C" fn scene_did_become_active(_: &Object, _: Sel, _: ObjcId) {
+            notify_pause_resume(false);
+        }
+
+        extern "C" fn scene_will_resign_active(_: &Object, _: Sel, _: ObjcId) {
+            notify_pause_resume(true);
+        }
+
+        unsafe {
+            decl.add_class_method(
+                sel!(conformsToProtocol:),
+                class_conforms_to_protocol as extern "C" fn(&Class, Sel, ObjcId) -> BOOL,
+            );
+            decl.add_method(
+                sel!(conformsToProtocol:),
+                instance_conforms_to_protocol as extern "C" fn(&Object, Sel, ObjcId) -> BOOL,
+            );
+            decl.add_method(
+                sel!(window),
+                get_window as extern "C" fn(&Object, Sel) -> ObjcId,
+            );
+            decl.add_method(
+                sel!(setWindow:),
+                set_window as extern "C" fn(&mut Object, Sel, ObjcId),
+            );
+            decl.add_method(
+                sel!(scene: willConnectToSession: options:),
+                scene_will_connect as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId),
+            );
+            decl.add_method(
+                sel!(sceneDidBecomeActive:),
+                scene_did_become_active as extern "C" fn(&Object, Sel, ObjcId),
+            );
+            decl.add_method(
+                sel!(sceneWillResignActive:),
+                scene_will_resign_active as extern "C" fn(&Object, Sel, ObjcId),
+            );
+        }
+        decl.register()
+    }) as *const Class
+}
+
 pub fn define_app_delegate() -> *const Class {
     let superclass = class!(NSObject);
     let mut decl = ClassDecl::new("NSAppDelegate", superclass).unwrap();
@@ -885,182 +1159,45 @@ pub fn define_app_delegate() -> *const Class {
         _: ObjcId,
     ) -> BOOL {
         unsafe {
-            let (f, conf) = RUN_ARGS.take().unwrap();
-
-            let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-            let screen_rect: NSRect = msg_send![main_screen, bounds];
-
-            let scale: f64 = if conf.high_dpi {
-                msg_send![main_screen, scale]
-            } else {
-                1.0
-            };
-            let screen_width = (screen_rect.size.width * scale) as i32;
-            let screen_height = (screen_rect.size.height * scale) as i32;
-
-            let view = match conf.platform.apple_gfx_api {
-                AppleGfxApi::OpenGl => {
-                    create_opengl_view(screen_rect, conf.sample_count, conf.high_dpi)
+            if Class::get("UIWindowScene").is_none() {
+                let window = setup_window(nil);
+                if !window.is_null() {
+                    let delegate_mut = delegate_self as *const Object as *mut Object;
+                    (*delegate_mut).set_ivar("window", window);
                 }
-                AppleGfxApi::Metal => {
-                    create_metal_view(screen_rect, conf.sample_count, conf.high_dpi)
-                }
-            };
-
-            let (textfield_dlg, textfield) = {
-                let textview_dlg = msg_send_![msg_send_![define_textview_dlg(), alloc], init];
-                let custom_class = define_hidden_textview();
-                let textview = msg_send_![
-                    msg_send_![custom_class, alloc],
-                    initWithFrame: screen_rect];
-                msg_send_![textview, setAutocapitalizationType: 0]; // UITextAutocapitalizationTypeNone
-                msg_send_![textview, setAutocorrectionType: 2]; // UITextAutocorrectionTypeYes / Default
-                msg_send_![textview, setSpellCheckingType: 2]; // UITextSpellCheckingTypeYes / Default
-                
-                let font: ObjcId = msg_send![class!(UIFont), systemFontOfSize: 16.0f64];
-                if !font.is_null() {
-                    let _: () = msg_send![textview, setFont: font];
-                }
-
-                let clear_color: ObjcId = msg_send![class!(UIColor), clearColor];
-                msg_send_![textview, setTintColor: clear_color];
-                msg_send_![textview, setTextColor: clear_color];
-                msg_send_![textview, setBackgroundColor: clear_color];
-                msg_send_![textview, setDelegate: textview_dlg];
-                msg_send_![textview, setText: apple_util::str_to_nsstring("")];
-                msg_send_![view.view, addSubview: textview];
-
-                let long_press_recognizer = msg_send_![
-                    msg_send_![class!(UILongPressGestureRecognizer), alloc],
-                    initWithTarget: textview_dlg
-                    action: sel!(handleLongPress:)
-                ];
-                msg_send_![long_press_recognizer, setMinimumPressDuration: 0.45f64];
-                msg_send_![long_press_recognizer, setCancelsTouchesInView: NO];
-                msg_send_![view.view, addGestureRecognizer: long_press_recognizer];
-
-                let notification_center = msg_send_![class!(NSNotificationCenter), defaultCenter];
-                let will_show = apple_util::str_to_nsstring("UIKeyboardWillShowNotification");
-                let will_hide = apple_util::str_to_nsstring("UIKeyboardWillHideNotification");
-                let will_change = apple_util::str_to_nsstring("UIKeyboardWillChangeFrameNotification");
-                let did_show = apple_util::str_to_nsstring("UIKeyboardDidShowNotification");
-                let did_change = apple_util::str_to_nsstring("UIKeyboardDidChangeFrameNotification");
-
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(keyboardWasShown:)
-                           name:will_show object:nil];
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(keyboardWillBeHidden:)
-                           name:will_hide object:nil];
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(keyboardDidChangeFrame:)
-                           name:will_change object:nil];
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(keyboardWasShown:)
-                           name:did_show object:nil];
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(keyboardDidChangeFrame:)
-                           name:did_change object:nil];
-                let text_did_change_name = apple_util::str_to_nsstring("UITextViewTextDidChangeNotification");
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(textViewDidChangeNotification:)
-                           name:text_did_change_name object:textview];
-                let selection_did_change_name = apple_util::str_to_nsstring("UITextViewTextDidChangeSelectionNotification");
-                msg_send_![notification_center, addObserver:textview_dlg
-                           selector:sel!(textViewDidChangeSelectionNotification:)
-                           name:selection_did_change_name object:textview];
-                (textview_dlg, textview)
-            };
-
-            let (tx, messages_rx) = std::sync::mpsc::channel();
-
-            MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx));
-
-            let clipboard = Box::new(IosClipboard);
-            let (tx, requests_rx) = std::sync::mpsc::channel();
-            crate::set_display(NativeDisplayData {
-                high_dpi: conf.high_dpi,
-                dpi_scale: scale as f32,
-                gfx_api: conf.platform.apple_gfx_api,
-                blocking_event_loop: conf.platform.blocking_event_loop,
-                view: view.view,
-                view_ctrl: view.view_ctrl,
-                ..NativeDisplayData::new(screen_width, screen_height, tx, clipboard)
-            });
-
-            let state_original = Arc::new(Mutex::new(MainThreadState {
-                quit: false,
-                paused: false,
-                update_requested: true,
-                view: view.view,
-                keymods: KeyMods {
-                    shift: false,
-                    ctrl: false,
-                    alt: false,
-                    logo: false,
-                },
-            }));
-
-            let payload = Box::new(IosDisplay {
-                view: view.view,
-                view_dlg: view.view_dlg,
-                view_ctrl: view.view_ctrl,
-                display_link: view.display_link,
-                textfield,
-                _textfield_dlg: textfield_dlg,
-                current_element_id: 0,
-                gfx_api: conf.platform.apple_gfx_api,
-
-                f: Some(Box::new(f)),
-                event_handler: None,
-                _gles2: view._gles2,
-                state: state_original.clone(),
-                requests_rx,
-                messages_rx,
-                blocking_event_loop: conf.platform.blocking_event_loop,
-                pause_transition_frame: false,
-            });
-            let payload_ptr = Box::into_raw(payload) as *mut std::ffi::c_void;
-
-            (*view.view).set_ivar("display_ptr", payload_ptr);
-            (*view.view_dlg).set_ivar("display_ptr", payload_ptr);
-            (*textfield_dlg).set_ivar("display_ptr", payload_ptr);
-
-            let window: ObjcId = msg_send![class!(UIWindow), alloc];
-            let window: ObjcId = msg_send![window, initWithFrame: screen_rect];
-            msg_send_![window, setRootViewController: view.view_ctrl];
-            msg_send_![
-                view.view_ctrl,
-                setNeedsUpdateOfScreenEdgesDeferringSystemGestures
-            ];
-            msg_send_![window, makeKeyAndVisible];
-            let delegate_mut = delegate_self as *const Object as *mut Object;
-            (*delegate_mut).set_ivar("window", window);
-            log("[miniquad] didFinishLaunchingWithOptions: created window & makeKeyAndVisible");
+            }
         }
         YES
     }
 
-    extern "C" fn application_did_become_active(_: &Object, _: Sel, _: ObjcId) {
-        let listener = native_display()
-            .lock()
-            .ok()
-            .and_then(|d| d.pause_resume_listener);
-        if let Some(listener) = listener {
-            listener(false);
+    extern "C" fn configuration_for_connecting_scene_session(
+        _: &Object,
+        _: Sel,
+        _app: ObjcId,
+        connecting_scene_session: ObjcId,
+        _options: ObjcId,
+    ) -> ObjcId {
+        unsafe {
+            let role: ObjcId = msg_send![connecting_scene_session, role];
+            let name = apple_util::str_to_nsstring("Default Configuration");
+            let config: ObjcId = msg_send![class!(UISceneConfiguration), alloc];
+            let config: ObjcId = msg_send![config, initWithName: name sessionRole: role];
+            let scene_dlg_cls = define_scene_delegate();
+            let _: () = msg_send![config, setDelegateClass: scene_dlg_cls];
+            msg_send![config, autorelease]
         }
-        send_message(Message::Resume);
+    }
+
+    extern "C" fn application_did_become_active(_: &Object, _: Sel, _: ObjcId) {
+        if Class::get("UIWindowScene").is_none() {
+            notify_pause_resume(false);
+        }
     }
 
     extern "C" fn application_will_resign_active(_: &Object, _: Sel, _: ObjcId) {
-        let listener = native_display()
-            .lock()
-            .ok()
-            .and_then(|d| d.pause_resume_listener);
-        if let Some(listener) = listener {
-            listener(true);
+        if Class::get("UIWindowScene").is_none() {
+            notify_pause_resume(true);
         }
-        send_message(Message::Pause);
     }
 
     unsafe {
@@ -1076,6 +1213,11 @@ pub fn define_app_delegate() -> *const Class {
             sel!(application: didFinishLaunchingWithOptions:),
             did_finish_launching_with_options
                 as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL,
+        );
+        decl.add_method(
+            sel!(application: configurationForConnectingSceneSession: options:),
+            configuration_for_connecting_scene_session
+                as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId) -> ObjcId,
         );
         decl.add_method(
             sel!(applicationDidBecomeActive:),
@@ -1385,6 +1527,9 @@ where
     let argc = 1;
     let mut argv = b"Miniquad\0" as *const u8 as *mut i8;
 
+    if Class::get("UIWindowScene").is_some() {
+        let _ = define_scene_delegate();
+    }
     let class: ObjcId = msg_send!(define_app_delegate(), class);
     let class_string = frameworks::NSStringFromClass(class as _);
 
