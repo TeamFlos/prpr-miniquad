@@ -736,9 +736,9 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnTouch(
     time: ndk_sys::jlong,
 ) {
     let phase = match action {
-        0 => TouchPhase::Started,
-        1 => TouchPhase::Moved,
-        2 => TouchPhase::Ended,
+        0 => TouchPhase::Moved,
+        1 => TouchPhase::Ended,
+        2 => TouchPhase::Started,
         3 => TouchPhase::Cancelled,
         x => panic!("Unsupported touch phase: {}", x),
     };

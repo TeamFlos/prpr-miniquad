@@ -38,6 +38,7 @@ struct IosDisplay {
     display_link: ObjcId,
     _textfield_dlg: ObjcId,
     textfield: ObjcId,
+    long_press_recognizer: ObjcId,
     current_element_id: u64,
     gfx_api: conf::AppleGfxApi,
 
@@ -271,6 +272,8 @@ impl IosDisplay {
                 max_length: _,
             } => unsafe {
                 self.current_element_id = element_id;
+                let recognizer_enabled = if element_id != 0 { YES } else { NO };
+                msg_send_![self.long_press_recognizer, setEnabled: recognizer_enabled];
 
                 if element_id == 0 {
                     self.show_keyboard(false);
@@ -334,18 +337,23 @@ fn send_message(message: Message) {
 pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadView", superclass).unwrap();
 
-    fn on_touch(this: &Object, event: ObjcId, phase: TouchPhase) {
+    fn on_touch(this: &Object, touches: ObjcId, phase: TouchPhase) {
         unsafe {
-            let enumerator: ObjcId = msg_send![event, allTouches];
-            let size: u64 = msg_send![enumerator, count];
-            let enumerator: ObjcId = msg_send![enumerator, objectEnumerator];
+            if touches.is_null() {
+                return;
+            }
+            let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
+            let size: u64 = msg_send![touches, count];
+            let enumerator: ObjcId = msg_send![touches, objectEnumerator];
 
             for _ in 0..size {
                 let ios_touch: ObjcId = msg_send![enumerator, nextObject];
+                if ios_touch.is_null() {
+                    break;
+                }
                 // Use the UITouch pointer as a stable ID instead of loop index
                 let touch_id = ios_touch as u64;
                 let mut ios_pos: NSPoint = msg_send![ios_touch, locationInView: this];
-                let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
                 ios_pos.x *= content_scale_factor;
                 ios_pos.y *= content_scale_factor;
 
@@ -360,20 +368,20 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
             }
         }
     }
-    extern "C" fn touches_began(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Started);
+    extern "C" fn touches_began(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchPhase::Started);
     }
 
-    extern "C" fn touches_moved(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Moved);
+    extern "C" fn touches_moved(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchPhase::Moved);
     }
 
-    extern "C" fn touches_ended(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Ended);
+    extern "C" fn touches_ended(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchPhase::Ended);
     }
 
-    extern "C" fn touches_canceled(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Cancelled);
+    extern "C" fn touches_cancelled(this: &Object, _: Sel, touches: ObjcId, _: ObjcId) {
+        on_touch(this, touches, TouchPhase::Cancelled);
     }
 
     unsafe {
@@ -391,8 +399,8 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
             touches_ended as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
         );
         decl.add_method(
-            sel!(touchesCanceled: withEvent:),
-            touches_canceled as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
+            sel!(touchesCancelled: withEvent:),
+            touches_cancelled as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
         );
     }
 
@@ -877,7 +885,7 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
         AppleGfxApi::Metal => create_metal_view(screen_rect, conf.sample_count, scale),
     };
 
-    let (textfield_dlg, textfield) = {
+    let (textfield_dlg, textfield, long_press_recognizer) = {
         let textview_dlg = msg_send_![msg_send_![define_textview_dlg(), alloc], init];
         let custom_class = define_hidden_textview();
         let textview = msg_send_![
@@ -907,6 +915,9 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
         ];
         msg_send_![long_press_recognizer, setMinimumPressDuration: 0.45f64];
         msg_send_![long_press_recognizer, setCancelsTouchesInView: NO];
+        msg_send_![long_press_recognizer, setDelaysTouchesBegan: NO];
+        msg_send_![long_press_recognizer, setDelaysTouchesEnded: NO];
+        msg_send_![long_press_recognizer, setEnabled: NO];
         msg_send_![view.view, addGestureRecognizer: long_press_recognizer];
 
         let notification_center = msg_send_![class!(NSNotificationCenter), defaultCenter];
@@ -941,7 +952,7 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
         msg_send_![notification_center, addObserver:textview_dlg
                    selector:sel!(textViewDidChangeSelectionNotification:)
                    name:selection_did_change_name object:textview];
-        (textview_dlg, textview)
+        (textview_dlg, textview, long_press_recognizer)
     };
 
     let (tx, messages_rx) = std::sync::mpsc::channel();
@@ -980,6 +991,7 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
         display_link: view.display_link,
         textfield,
         _textfield_dlg: textfield_dlg,
+        long_press_recognizer,
         current_element_id: 0,
         gfx_api: conf.platform.apple_gfx_api,
 
