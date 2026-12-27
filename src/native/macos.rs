@@ -659,9 +659,10 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             let mut dx: f64 = msg_send![event, scrollingDeltaX];
             let mut dy: f64 = msg_send![event, scrollingDeltaY];
 
-            if !msg_send![event, hasPreciseScrollingDeltas] {
-                dx *= 10.0;
-                dy *= 10.0;
+            let precise: BOOL = msg_send![event, hasPreciseScrollingDeltas];
+            if precise != NO {
+                dx *= 0.1;
+                dy *= 0.1;
             }
             if let Some(event_handler) = payload.context() {
                 event_handler.mouse_wheel_event(dx as f32, dy as f32);
