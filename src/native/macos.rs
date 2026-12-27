@@ -48,6 +48,7 @@ pub struct MacosDisplay {
     ime_enabled: bool,
     ime_position: (i32, i32),
     marked_text: String,
+    marked_selection: NSRange,
 }
 
 impl MacosDisplay {
@@ -296,15 +297,21 @@ impl MacosDisplay {
                             let _: () = msg_send![ctx, activate];
                             let _: () = msg_send![ctx, invalidateCharacterCoordinates];
                         } else {
-                            let _: () = msg_send![ctx, deactivate];
                             let _: () = msg_send![ctx, discardMarkedText];
+                            let _: () = msg_send![ctx, deactivate];
                         }
                     }
                 }
-                if !enabled && !self.marked_text.is_empty() {
-                    self.marked_text.clear();
-                    if let Some(event_handler) = self.context() {
-                        event_handler.on_ime_preedit("", 0);
+                if !enabled {
+                    self.marked_selection = NSRange {
+                        location: 0,
+                        length: 0,
+                    };
+                    if !self.marked_text.is_empty() {
+                        self.marked_text.clear();
+                        if let Some(event_handler) = self.context() {
+                            event_handler.on_ime_preedit("", 0);
+                        }
                     }
                 }
             }
@@ -724,11 +731,25 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
         }
     }
 
-    extern "C" fn selected_range(_this: &Object, _sel: Sel) -> NSRange {
-        NSRange {
-            location: 0,
-            length: 0,
+    extern "C" fn selected_range(this: &Object, _sel: Sel) -> NSRange {
+        let payload = get_window_payload(this);
+        if payload.marked_text.is_empty() {
+            NSRange {
+                location: 0,
+                length: 0,
+            }
+        } else {
+            payload.marked_selection
         }
+    }
+
+    extern "C" fn do_command_by_selector(_this: &Object, _sel: Sel, _command: Sel) {
+        // Editing keys already reach the application via key_down_event;
+        // falling back to NSResponder's default implementation triggers NSBeep().
+    }
+
+    extern "C" fn character_index_for_point(_this: &Object, _sel: Sel, _point: NSPoint) -> u64 {
+        u64::MAX // NSNotFound
     }
 
     extern "C" fn set_marked_text(
@@ -749,6 +770,7 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
             };
 
             payload.marked_text = text.clone();
+            payload.marked_selection = selected_range;
             if let Some(event_handler) = payload.context() {
                 let cursor_pos = selected_range.location as usize;
                 event_handler.on_ime_preedit(&text, cursor_pos);
@@ -759,6 +781,10 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
     extern "C" fn unmark_text(this: &Object, _sel: Sel) {
         let payload = get_window_payload(this);
         payload.marked_text.clear();
+        payload.marked_selection = NSRange {
+            location: 0,
+            length: 0,
+        };
         if let Some(event_handler) = payload.context() {
             event_handler.on_ime_preedit("", 0);
         }
@@ -782,6 +808,10 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
 
             let is_ime_commit = !payload.marked_text.is_empty();
             payload.marked_text.clear();
+            payload.marked_selection = NSRange {
+                location: 0,
+                length: 0,
+            };
             let mods = payload.modifiers.to_keymods();
             if let Some(event_handler) = payload.context() {
                 if is_ime_commit {
@@ -1175,6 +1205,14 @@ unsafe fn view_base_decl(decl: &mut ClassDecl) {
         sel!(firstRectForCharacterRange:actualRange:),
         first_rect_for_character_range
             as extern "C" fn(&Object, Sel, NSRange, *mut c_void) -> NSRect,
+    );
+    decl.add_method(
+        sel!(doCommandBySelector:),
+        do_command_by_selector as extern "C" fn(&Object, Sel, Sel),
+    );
+    decl.add_method(
+        sel!(characterIndexForPoint:),
+        character_index_for_point as extern "C" fn(&Object, Sel, NSPoint) -> u64,
     );
     decl.add_method(
         sel!(firstRectForCharacterRange:),
@@ -1654,6 +1692,10 @@ where
         ime_enabled: false,
         ime_position: (0, 0),
         marked_text: String::new(),
+        marked_selection: NSRange {
+            location: 0,
+            length: 0,
+        },
     };
 
     let app_delegate_class = define_app_delegate();
