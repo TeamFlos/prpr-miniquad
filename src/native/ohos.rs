@@ -46,6 +46,8 @@ const OPENGTX_DISABLE_FLAG_PATH: &str = "/data/storage/el2/base/disable_opengtx"
 static IS_2IN1_DEVICE: AtomicBool = AtomicBool::new(false);
 static OPENGTX_ENABLED: AtomicBool = AtomicBool::new(true);
 static INTERCEPTOR: AtomicUsize = AtomicUsize::new(0);
+static VSYNC_SIGNAL: OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+static VSYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REQUEST_CALLBACK: OnceLock<
     ThreadsafeFunction<String, (), String, napi_ohos::Status, false, false, 1>,
 > = OnceLock::new();
@@ -325,9 +327,11 @@ impl MainThreadState {
                 width,
                 height,
             } => {
-                let mut d = crate::native_display().lock().unwrap();
-                d.screen_width = width as _;
-                d.screen_height = height as _;
+                {
+                    let mut d = crate::native_display().lock().unwrap();
+                    d.screen_width = width as _;
+                    d.screen_height = height as _;
+                }
                 if is_opengtx_enabled() {
                     match &mut self.opengtx {
                         Some(opengtx) => opengtx.dispatch_scene_info(width, height),
@@ -590,6 +594,7 @@ where
     let f = SendHack(f);
 
     let (tx, rx) = mpsc::channel();
+    let _ = VSYNC_SIGNAL.get_or_init(|| (std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
 
     // On non-android targets `NativeDisplayData` expects an `mpsc::Sender<Request>`.
     // Forward those requests into the main `Message` channel as `Message::Request`.
@@ -709,15 +714,28 @@ where
             }
         }
 
+        let mut last_vsync = 0u64;
         while !s.quit {
+            if VSYNC_ACTIVE.load(Ordering::Relaxed) {
+                if let Some((lock, cvar)) = VSYNC_SIGNAL.get() {
+                    if let Ok(mut seq) = lock.lock() {
+                        if *seq == last_vsync {
+                            let (guard, _) = cvar
+                                .wait_timeout(seq, std::time::Duration::from_millis(16))
+                                .unwrap_or_else(|e| e.into_inner());
+                            seq = guard;
+                        }
+                        last_vsync = *seq;
+                    }
+                }
+            }
+
             // process all the messages from the main thread
             while let Ok(msg) = rx.try_recv() {
                 s.process_message(msg);
             }
 
             s.frame();
-
-            thread::yield_now();
         }
 
         (s.libegl.eglMakeCurrent)(
@@ -788,7 +806,17 @@ where
     //}
 
     let _ = xcomponent.register_callback();
-    let _ = xcomponent.on_frame_callback(|_, _, _| Ok(()));
+    let _ = xcomponent.on_frame_callback(|_, _, _| {
+        VSYNC_ACTIVE.store(true, Ordering::Relaxed);
+        if let Some((lock, cvar)) = VSYNC_SIGNAL.get() {
+            if let Ok(mut seq) = lock.lock() {
+                *seq = seq.wrapping_add(1);
+                cvar.notify_one();
+            }
+        }
+        Ok(())
+    });
+    set_display_sync(&xcomponent);
 }
 
 #[napi]
