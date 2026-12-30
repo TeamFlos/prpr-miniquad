@@ -467,24 +467,30 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         // Measure the view, not the device screen — iOS-on-Mac
         // windowed mode has view < UIScreen.
         let view_bounds: NSRect = unsafe { msg_send![payload.view, bounds] };
-        let content_scale_factor: f64 =
-            unsafe { msg_send![payload.view, contentScaleFactor] };
+        let content_scale_factor: f64 = unsafe { msg_send![payload.view, contentScaleFactor] };
         let screen_width = (view_bounds.size.width * content_scale_factor) as i32;
         let screen_height = (view_bounds.size.height * content_scale_factor) as i32;
-        let dpi_scale = content_scale_factor as f32;
 
         let needs_update = {
-            let d = native_display().lock().unwrap();
-            d.screen_width != screen_width
+            let mut d = native_display().lock().unwrap();
+            let dpi_scale = if d.high_dpi {
+                content_scale_factor as f32
+            } else {
+                1.0
+            };
+            if d.screen_width != screen_width
                 || d.screen_height != screen_height
                 || d.dpi_scale != dpi_scale
-        };
-        if needs_update {
             {
-                let mut d = native_display().lock().unwrap();
                 d.screen_width = screen_width;
                 d.screen_height = screen_height;
+                d.dpi_scale = dpi_scale;
+                true
+            } else {
+                false
             }
+        };
+        if needs_update {
             send_message(Message::Resize {
                 width: screen_width,
                 height: screen_height,
@@ -872,11 +878,12 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
         (main_screen, rect)
     };
 
-    let scale: f64 = if conf.high_dpi && !screen.is_null() {
+    let scale: f64 = if !screen.is_null() {
         msg_send![screen, scale]
     } else {
         1.0
     };
+    let dpi_scale = if conf.high_dpi { scale as f32 } else { 1.0 };
     let screen_width = (screen_rect.size.width * scale) as i32;
     let screen_height = (screen_rect.size.height * scale) as i32;
 
@@ -963,7 +970,7 @@ unsafe fn setup_window(window_scene: ObjcId) -> ObjcId {
     let (tx, requests_rx) = std::sync::mpsc::channel();
     crate::set_display(NativeDisplayData {
         high_dpi: conf.high_dpi,
-        dpi_scale: scale as f32,
+        dpi_scale,
         gfx_api: conf.platform.apple_gfx_api,
         blocking_event_loop: conf.platform.blocking_event_loop,
         view: view.view,
