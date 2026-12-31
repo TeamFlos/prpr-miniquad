@@ -235,15 +235,12 @@ impl WindowsDisplay {
 
         let win_style = get_win_style(self.fullscreen, self.window_resizable);
         let win_style_ex: DWORD = unsafe { GetWindowLongA(self.wnd, GWL_EXSTYLE) as _ };
-        if unsafe {
-            AdjustWindowRectEx(
-                &mut rect as *mut _ as _,
-                win_style,
-                false as _,
-                win_style_ex,
-            )
-        } != 0
-        {
+        let dpi = if self.dpi_aware {
+            (self.window_scale * 96.0).round() as UINT
+        } else {
+            0
+        };
+        if unsafe { adjust_window_rect_for_dpi(&mut rect, win_style, win_style_ex, dpi) } != 0 {
             final_new_width = (rect.right - rect.left) as _;
             final_new_height = (rect.bottom - rect.top) as _;
         }
@@ -300,13 +297,14 @@ impl WindowsDisplay {
             SetWindowLong(self.wnd, GWL_STYLE, win_style as _);
 
             if self.fullscreen {
+                let (fx, fy, fw, fh) = current_monitor_rect(self.wnd);
                 SetWindowPos(
                     self.wnd,
                     HWND_TOP,
-                    0,
-                    0,
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
+                    fx,
+                    fy,
+                    fw,
+                    fh,
                     SWP_FRAMECHANGED | SWP_DEFERERASE | SWP_DRAWFRAME,
                 );
             } else if let Some(rect) = self.windowed_rect {
@@ -331,7 +329,12 @@ impl WindowsDisplay {
                     bottom: h,
                 };
                 let win_style_ex: DWORD = GetWindowLongA(self.wnd, GWL_EXSTYLE) as _;
-                AdjustWindowRectEx(&mut rect as *mut _ as _, win_style, false as _, win_style_ex);
+                let dpi = if self.dpi_aware {
+                    (self.window_scale * 96.0).round() as UINT
+                } else {
+                    0
+                };
+                adjust_window_rect_for_dpi(&mut rect, win_style, win_style_ex, dpi);
                 SetWindowPos(
                     self.wnd,
                     std::ptr::null_mut(),
@@ -473,6 +476,41 @@ unsafe extern "system" fn win32_wndproc(
     if display_ptr == 0 {
         return DefWindowProcW(hwnd, umsg, wparam, lparam);
     }
+
+    const WM_DPICHANGED_MSG: UINT = 0x02E0;
+    if umsg == WM_DPICHANGED_MSG {
+        let new_dpi = LOWORD(wparam as u32) as f32;
+        let new_scale = if new_dpi > 0.0 { new_dpi / 96.0 } else { 1.0 };
+        let (dpi_aware, fullscreen) = {
+            let payload = &mut *(display_ptr as *mut WindowsDisplay);
+            if payload.dpi_aware {
+                payload.window_scale = new_scale;
+                payload.content_scale = new_scale;
+                payload.update_requested = true;
+            }
+            (payload.dpi_aware, payload.fullscreen)
+        };
+        if dpi_aware {
+            crate::native_display().lock().unwrap().dpi_scale = new_scale;
+            // Apply Windows-suggested outer window rect after releasing both
+            // `&mut WindowsDisplay` and `native_display()` locks, since SetWindowPos
+            // synchronously re-enters `win32_wndproc` with `WM_SIZE`.
+            if !fullscreen && lparam != 0 {
+                let suggested = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    NULL as _,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        return 0;
+    }
+
     let payload = &mut *(display_ptr as *mut WindowsDisplay);
     let event_handler = payload.event_handler.as_mut().unwrap();
 
@@ -1052,6 +1090,7 @@ unsafe fn create_window(
     resizable: bool,
     width: i32,
     height: i32,
+    dpi: UINT,
 ) -> (HWND, HDC) {
     let mut wndclassw: WNDCLASSW = std::mem::zeroed();
 
@@ -1097,7 +1136,9 @@ unsafe fn create_window(
         rect.bottom = height;
     }
 
-    AdjustWindowRectEx(&rect as *const _ as _, win_style, false as _, win_ex_style);
+    if !fullscreen {
+        adjust_window_rect_for_dpi(&mut rect, win_style, win_ex_style, dpi);
+    }
     let win_width = rect.right - rect.left;
     let win_height = rect.bottom - rect.top;
     let class_name = "MINIQUADAPP\0".encode_utf16().collect::<Vec<u16>>();
@@ -1301,9 +1342,52 @@ impl WindowsDisplay {
     }
 }
 
-unsafe fn query_dpi_scale() -> f32 {
-    let pt = POINT { x: 1, y: 1 };
-    let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+unsafe fn load_user32_proc(name: &[u8]) -> *mut std::ffi::c_void {
+    let user32 = "user32.dll\0".encode_utf16().collect::<Vec<u16>>();
+    let module = GetModuleHandleW(user32.as_ptr());
+    if module.is_null() {
+        return std::ptr::null_mut();
+    }
+    GetProcAddress(module, name.as_ptr() as _) as *mut std::ffi::c_void
+}
+
+unsafe fn enable_dpi_awareness() {
+    // Prefer Per-Monitor DPI Aware V2 (Windows 10 1703+), which scales both client
+    // notifications (`WM_DPICHANGED`) and non-client chrome / child Win32 dialogs
+    // across monitors. Fall back to Per-Monitor V1 (Windows 8.1+) and System DPI.
+    type SetProcessDpiAwarenessContextFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    let proc_ptr = load_user32_proc(b"SetProcessDpiAwarenessContext\0");
+    if !proc_ptr.is_null() {
+        let set_ctx: SetProcessDpiAwarenessContextFn = std::mem::transmute(proc_ptr);
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        if set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut _) != 0 {
+            return;
+        }
+    }
+    if SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) == 0 {
+        return;
+    }
+    SetProcessDPIAware();
+}
+
+unsafe fn query_window_dpi(hwnd: HWND) -> UINT {
+    if !hwnd.is_null() {
+        type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> UINT;
+        let proc_ptr = load_user32_proc(b"GetDpiForWindow\0");
+        if !proc_ptr.is_null() {
+            let get_dpi: GetDpiForWindowFn = std::mem::transmute(proc_ptr);
+            let dpi = get_dpi(hwnd);
+            if dpi > 0 {
+                return dpi;
+            }
+        }
+    }
+    let hm = if !hwnd.is_null() {
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    } else {
+        MonitorFromPoint(POINT { x: 1, y: 1 }, MONITOR_DEFAULTTONEAREST)
+    };
     let mut dpix: UINT = 0;
     let mut dpiy: UINT = 0;
     let hr = GetDpiForMonitor(
@@ -1313,10 +1397,50 @@ unsafe fn query_dpi_scale() -> f32 {
         &mut dpiy as *mut _ as _,
     );
     if hr == 0 && dpix > 0 {
-        dpix as f32 / 96.0
+        dpix
     } else {
-        1.0
+        96
     }
+}
+
+unsafe fn adjust_window_rect_for_dpi(
+    rect: &mut RECT,
+    style: DWORD,
+    ex_style: DWORD,
+    dpi: UINT,
+) -> i32 {
+    if dpi > 0 {
+        type AdjustWindowRectExForDpiFn =
+            unsafe extern "system" fn(*mut RECT, DWORD, i32, DWORD, UINT) -> i32;
+        let proc_ptr = load_user32_proc(b"AdjustWindowRectExForDpi\0");
+        if !proc_ptr.is_null() {
+            let adjust_for_dpi: AdjustWindowRectExForDpiFn = std::mem::transmute(proc_ptr);
+            return adjust_for_dpi(rect as *mut _, style, 0, ex_style, dpi);
+        }
+    }
+    AdjustWindowRectEx(rect as *mut _, style, 0, ex_style)
+}
+
+unsafe fn current_monitor_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if !hm.is_null() {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
+        if GetMonitorInfoW(hm, &mut mi as *mut _) != 0 {
+            return (
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left,
+                mi.rcMonitor.bottom - mi.rcMonitor.top,
+            );
+        }
+    }
+    (
+        0,
+        0,
+        GetSystemMetrics(SM_CXSCREEN),
+        GetSystemMetrics(SM_CYSCREEN),
+    )
 }
 
 pub fn run<F>(conf: &Conf, f: F)
@@ -1324,21 +1448,54 @@ where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
     unsafe {
-        let window_scale = if conf.high_dpi {
-            SetProcessDPIAware();
-            query_dpi_scale()
+        let mut initial_dpi: UINT = 96;
+        let mut window_scale = if conf.high_dpi {
+            enable_dpi_awareness();
+            initial_dpi = query_window_dpi(std::ptr::null_mut());
+            initial_dpi as f32 / 96.0
         } else {
             1.0
         };
-        let initial_width = (conf.window_width as f32 * window_scale).round() as i32;
-        let initial_height = (conf.window_height as f32 * window_scale).round() as i32;
+        let mut initial_width = (conf.window_width as f32 * window_scale).round() as i32;
+        let mut initial_height = (conf.window_height as f32 * window_scale).round() as i32;
         let (wnd, dc) = create_window(
             &conf.window_title,
             conf.fullscreen,
             conf.window_resizable,
             initial_width,
             initial_height,
+            if conf.high_dpi { initial_dpi } else { 0 },
         );
+        // `CW_USEDEFAULT` may place the window on a secondary monitor with a
+        // different DPI than the primary monitor; re-adjust before showing it.
+        if conf.high_dpi {
+            let actual_dpi = query_window_dpi(wnd);
+            if actual_dpi != initial_dpi {
+                window_scale = actual_dpi as f32 / 96.0;
+                initial_width = (conf.window_width as f32 * window_scale).round() as i32;
+                initial_height = (conf.window_height as f32 * window_scale).round() as i32;
+                if !conf.fullscreen {
+                    let win_style = get_win_style(false, conf.window_resizable);
+                    let win_style_ex: DWORD = GetWindowLongA(wnd, GWL_EXSTYLE) as _;
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: initial_width,
+                        bottom: initial_height,
+                    };
+                    adjust_window_rect_for_dpi(&mut rect, win_style, win_style_ex, actual_dpi);
+                    SetWindowPos(
+                        wnd,
+                        NULL as _,
+                        0,
+                        0,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
         if let Some(icon) = &conf.icon {
             set_icon(wnd, icon);
         }
