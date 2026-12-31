@@ -1211,15 +1211,22 @@ impl WindowsDisplay {
             // Get the client area rectangle in client coordinates
             let mut client_rect: RECT = std::mem::zeroed();
             if GetClientRect(hwnd, &mut client_rect as *mut _ as _) != 0 {
-                // Calculate window width and height based on the client area
-                let window_width =
-                    ((client_rect.right - client_rect.left) as f32 / self.window_scale) as i32;
-                let window_height =
-                    ((client_rect.bottom - client_rect.top) as f32 / self.window_scale) as i32;
+                let client_width = client_rect.right - client_rect.left;
+                let client_height = client_rect.bottom - client_rect.top;
 
-                // Prevent a framebuffer size of 0 when the window is minimized
-                let fb_width = ((window_width as f32 * self.content_scale) as i32).max(1);
-                let fb_height = ((window_height as f32 * self.content_scale) as i32).max(1);
+                // When DPI-aware, GetClientRect already returns physical framebuffer pixels;
+                // avoid dividing and multiplying back by fractional scales (e.g. 1.25/1.75),
+                // which truncates 1-2 px via integer cast.
+                let (fb_width, fb_height) = if self.dpi_aware {
+                    (client_width.max(1), client_height.max(1))
+                } else {
+                    let window_width = (client_width as f32 / self.window_scale) as i32;
+                    let window_height = (client_height as f32 / self.window_scale) as i32;
+                    (
+                        ((window_width as f32 * self.content_scale) as i32).max(1),
+                        ((window_height as f32 * self.content_scale) as i32).max(1),
+                    )
+                };
 
                 // Check for size changes
                 if fb_width != d.screen_width || fb_height != d.screen_height {
@@ -1246,23 +1253,10 @@ impl WindowsDisplay {
         false
     }
 
-    unsafe fn init_dpi(&mut self, high_dpi: bool) {
+    unsafe fn init_dpi(&mut self, high_dpi: bool, window_scale: f32) {
         self.dpi_aware = high_dpi;
-        // get dpi scale factor for main monitor
         if self.dpi_aware {
-            let pt = POINT { x: 1, y: 1 };
-            let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut dpix: UINT = 0;
-            let mut dpiy: UINT = 0;
-            let hr = GetDpiForMonitor(
-                hm,
-                MDT_EFFECTIVE_DPI,
-                &mut dpix as *mut _ as _,
-                &mut dpiy as *mut _ as _,
-            );
-            assert_eq!(hr, 0);
-            //  clamp window scale to an integer factor
-            self.window_scale = dpix as f32 / 96.0;
+            self.window_scale = window_scale;
         }
         if high_dpi {
             self.content_scale = self.window_scale;
@@ -1307,20 +1301,43 @@ impl WindowsDisplay {
     }
 }
 
+unsafe fn query_dpi_scale() -> f32 {
+    let pt = POINT { x: 1, y: 1 };
+    let hm = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut dpix: UINT = 0;
+    let mut dpiy: UINT = 0;
+    let hr = GetDpiForMonitor(
+        hm,
+        MDT_EFFECTIVE_DPI,
+        &mut dpix as *mut _ as _,
+        &mut dpiy as *mut _ as _,
+    );
+    if hr == 0 && dpix > 0 {
+        dpix as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
 pub fn run<F>(conf: &Conf, f: F)
 where
     F: 'static + FnOnce() -> Box<dyn EventHandler>,
 {
     unsafe {
-        if conf.high_dpi {
+        let window_scale = if conf.high_dpi {
             SetProcessDPIAware();
-        }
+            query_dpi_scale()
+        } else {
+            1.0
+        };
+        let initial_width = (conf.window_width as f32 * window_scale).round() as i32;
+        let initial_height = (conf.window_height as f32 * window_scale).round() as i32;
         let (wnd, dc) = create_window(
             &conf.window_title,
             conf.fullscreen,
             conf.window_resizable,
-            conf.window_width as _,
-            conf.window_height as _,
+            initial_width,
+            initial_height,
         );
         if let Some(icon) = &conf.icon {
             set_icon(wnd, icon);
@@ -1352,7 +1369,7 @@ where
             update_requested: true,
             ime_position: None,
         };
-        display.init_dpi(conf.high_dpi);
+        display.init_dpi(conf.high_dpi, window_scale);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let clipboard = Box::new(clipboard::WindowsClipboard::new());
@@ -1360,7 +1377,7 @@ where
             high_dpi: conf.high_dpi,
             dpi_scale: display.window_scale,
             blocking_event_loop: conf.platform.blocking_event_loop,
-            ..NativeDisplayData::new(conf.window_width, conf.window_height, tx, clipboard)
+            ..NativeDisplayData::new(initial_width, initial_height, tx, clipboard)
         });
 
         display.update_dimensions(wnd);
